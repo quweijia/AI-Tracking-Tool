@@ -1,6 +1,9 @@
 /** Layout 框架文案（顶栏 / 侧边栏 / 全局弹窗） */
 export default {
-  appName: 'AI 走查工具',
+  appName: '视序 - AI 走查工作台',
+  // 顶栏标题：主品牌 + 副标题
+  appBrand: '视序',
+  appSubtitle: 'AI 走查工作台',
   // 自绘窗口控制按钮
   winClose: '关闭',
   winMinimize: '最小化',
@@ -14,7 +17,7 @@ export default {
   navAssistant: 'AI 小助手',
   navMcp: 'MCP 管理',
   navSkills: 'SkillHub',
-  navAuth: '应用授权',
+  navAuth: '服务集成',
   navBrowser: '浏览器管理',
   navAbout: '关于应用',
   // 侧边栏
@@ -25,11 +28,11 @@ export default {
   navReports: '分析报告',
   navTrash: '回收站',
   // 产品模式（阶段 1：标题 / 菜单 / 占位页文案）
-  productAppName: '产品标注工具',
+  productAppName: '产品标注工作台',
   navProductAnnotation: '产品标注',
   productHomeEmpty: '产品标注功能建设中，敬请期待',
-  switchToProduct: '切换到产品标注工具',
-  switchToWalk: '切换到AI走查工具',
+  switchToProduct: '切换到产品标注工作台',
+  switchToWalk: '切换到 AI 走查工作台',
   treeCollapse: '收起',
   treeExpand: '展开',
   emptyProjects: '暂无项目',

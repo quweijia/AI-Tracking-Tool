@@ -11,10 +11,12 @@ interface Props {
   /** 保存编辑后的页面信息（figmaUrl/devUrl 传 undefined 表示清空） */
   onSave: (fields: { pageName: string; platform: Platform; figmaUrl?: string; devUrl?: string }) => void
   onCancel: () => void
+  /** 删除页面（含确认交互，由父级实现）；不传则不显示左下角删除按钮 */
+  onDelete?: () => void
 }
 
 /** 编辑走查页面基本信息：页面名称、端类型、设计稿 Figma 链接、开发环境页面 URL */
-export default function EditPageModal({ page, onSave, onCancel }: Props) {
+export default function EditPageModal({ page, onSave, onCancel, onDelete }: Props) {
   const { t } = useTranslation('editPageModal')
   const [pageName, setPageName] = useState(page.pageName)
   const [platform, setPlatform] = useState<Platform>(page.platform)
@@ -96,6 +98,11 @@ export default function EditPageModal({ page, onSave, onCancel }: Props) {
         />
 
         <div className="modal-actions">
+          {onDelete && (
+            <button className="btn-danger" onClick={onDelete}>
+              {t('deletePage')}
+            </button>
+          )}
           <span className="modal-spacer" />
           <button className="btn-secondary" onClick={onCancel}>
             {t('cancel')}

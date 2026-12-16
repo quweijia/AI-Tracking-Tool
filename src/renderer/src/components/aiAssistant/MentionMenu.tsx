@@ -45,7 +45,15 @@ export default function MentionMenu({ projectId, pageId, query, onPick, onClose 
     [projectId]
   )
   const issues = useLiveQuery<Issue[]>(
-    () => (pageId ? db.issues.where('pageId').equals(pageId).reverse().sortBy('createdAt') : Promise.resolve([])),
+    () =>
+      pageId
+        ? db.issues
+            .where('pageId')
+            .equals(pageId)
+            .reverse()
+            .sortBy('createdAt')
+            .then((rows) => rows.filter((i) => i.shape !== 'region')) // 区域框（定点分析范围）不是问题，不进 @ 引用清单
+        : Promise.resolve([]),
     [pageId]
   )
 

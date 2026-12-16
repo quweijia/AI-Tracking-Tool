@@ -2,12 +2,14 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   permanentlyDeleteWalkFolders,
+  permanentlyDeleteWalkGroups,
   permanentlyDeleteWalkPages,
   permanentlyDeleteWalkProjects,
   permanentlyDeleteReports,
   getWalkTrashRows,
   getWalkTrashReports,
   restoreWalkFolders,
+  restoreWalkGroups,
   restoreWalkPages,
   restoreWalkProjects,
   restoreWalkReports,
@@ -78,6 +80,16 @@ function KindIcon({ kind }: { kind: TrashKind }) {
       </svg>
     )
   }
+  if (kind === 'group') {
+    // 对比组：两张层叠画板（前后两片，前片带角标）
+    return (
+      <svg {...common}>
+        <rect x="3" y="6" width="13" height="13" rx="2" />
+        <path d="M8 6V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-1" />
+        <path d="M7 12.5h5" />
+      </svg>
+    )
+  }
   return (
     <svg {...common}>
       <rect x="4" y="3" width="16" height="18" rx="2" />
@@ -96,6 +108,7 @@ async function restoreByMode(productMode: boolean, kind: TrashKind, id: string) 
   }
   if (kind === 'project') return restoreWalkProjects([id])
   if (kind === 'folder') return restoreWalkFolders([id])
+  if (kind === 'group') return restoreWalkGroups([id])
   if (kind === 'report') return restoreWalkReports([id])
   return restoreWalkPages([id])
 }
@@ -123,9 +136,11 @@ async function purgeByMode(productMode: boolean, rows: TrashRow[]) {
     const p = idsOf('project')
     const f = idsOf('folder')
     const g = idsOf('page')
+    const grp = idsOf('group')
     if (p.length) merge(await permanentlyDeleteWalkProjects(p))
     if (f.length) merge(await permanentlyDeleteWalkFolders(f))
     if (g.length) merge(await permanentlyDeleteWalkPages(g))
+    if (grp.length) merge(await permanentlyDeleteWalkGroups(grp))
   }
   return { ok, failed }
 }
@@ -395,6 +410,7 @@ export default function TrashPage() {
     { key: 'project', label: t('typeProject') },
     { key: 'folder', label: t('typeFolder') },
     { key: 'page', label: t('typePage') },
+    { key: 'group', label: t('typeGroup') },
     { key: 'report', label: t('typeReport') }
   ]
 

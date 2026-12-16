@@ -355,6 +355,56 @@ function segmentImageInfo(seg: PreparedImage): ModelImageInfo {
   return { dataUrl: seg.dataUrl, origW: seg.W, origH: seg.H, sentW: seg.W, sentH: seg.H, scale: 1 }
 }
 
+/** 定点分析区域裁剪结果：在送图基准图上裁剪框的位置与尺寸（像素），用于把模型坐标换算回整页 */
+interface RegionCrop extends PreparedImage {
+  left: number
+  top: number
+  cropW: number
+  cropH: number
+}
+
+/**
+ * 定点分析：按归一化矩形（0~1，相对原图）在送图基准图上裁剪「区域 + 留白」。
+ * 留白取区域宽高的 25%（至少 16px），让模型看全区域边缘元素；小区域等比放大（最多 4×，
+ * 且不超过 1299×1024 送图上限）提升细节辨识；过高区域等比缩小到上限内。
+ */
+function cropRegion(
+  pre: PreparedImage,
+  r: { x: number; y: number; width: number; height: number }
+): RegionCrop {
+  const rx = clamp01(r.x) * pre.W
+  const ry = clamp01(r.y) * pre.H
+  const rw = clamp01(r.width) * pre.W
+  const rh = clamp01(r.height) * pre.H
+  const padX = Math.max(16, rw * 0.25)
+  const padY = Math.max(16, rh * 0.25)
+  const left = Math.max(0, Math.round(rx - padX))
+  const top = Math.max(0, Math.round(ry - padY))
+  const right = Math.min(pre.W, Math.round(rx + rw + padX))
+  const bottom = Math.min(pre.H, Math.round(ry + rh + padY))
+  const cropW = Math.max(1, right - left)
+  const cropH = Math.max(1, bottom - top)
+  const scale = Math.min(4, AI_SEGMENT_MAX_W / cropW, AI_SEGMENT_MAX_H / cropH)
+  const outW = Math.max(1, Math.round(cropW * scale))
+  const outH = Math.max(1, Math.round(cropH * scale))
+  const img = nativeImage.createFromDataURL(pre.dataUrl).crop({ x: left, y: top, width: cropW, height: cropH })
+  const out = outW === cropW && outH === cropH ? img : img.resize({ width: outW, height: outH })
+  console.log(
+    `[ai-coord] 定点裁剪：基准 ${pre.W}x${pre.H}px → 裁剪 [${left},${top}] ${cropW}x${cropH}px → 送图 ${outW}x${outH}px（scale=${scale.toFixed(2)}）`
+  )
+  return {
+    dataUrl: `data:image/png;base64,${out.toPNG().toString('base64')}`,
+    W: outW,
+    H: outH,
+    origW: pre.origW,
+    origH: pre.origH,
+    left,
+    top,
+    cropW,
+    cropH
+  }
+}
+
 /** 模型输出的像素 bbox（x1,y1=左上角，x2,y2=右下角，基于传给模型的图片坐标系） */
 interface PixelBbox {
   x1: number
@@ -558,6 +608,14 @@ const SYSTEM_PROMPT = `你是资深 UI 设计师，正在对开发实现页面�
 - levelReason：level="optional" 时必填，一句话说明判定理由（如「设计稿与开发图视觉一致，仅无障碍规范不达标，属于设计选型，仅供评审参考」）；level="required" 时不输出该字段
 - suggestion：current=开发现状描述，fix=建议改法，properties=涉及的 CSS 属性（可选，如 color、line-height、text-overflow）
 - 控制在 15 个问题以内，按影响从大到小排序；对比后确实无问题时输出 {"issues":[]}`
+
+/** 定点分析模式附加规则：接在基础走查规则之后（复用同一输出格式与分级规则，仅收窄校验范围） */
+const TARGETED_REGION_PROMPT = `
+
+【定点分析模式】用户已在页面上手动框选了需要重点校验的区域，本次提供的两张图分别是设计稿与开发截图中「该区域及其四周少量留白」的裁剪放大图（两图裁剪范围一致，对应同一区域）。
+- 只校验该区域内（不含四周留白）的设计还原问题；留白部分与区域外内容一律不检查、不报告。
+- 用户消息中的「区域备注」为用户补充的校验要求：逐条核对，并在相关问题的 description 中说明核对结果。
+- 该区域内两张图一致时输出 {"issues":[]}，不要为了凑数报告细微差异。`
 
 /** 自动走查检查项注入（来自面板「自定义检查项」配置） */
 interface WalkOptionsInput {
@@ -898,6 +956,132 @@ function registerAiHandlers(): void {
         }
         const segStat = nSeg > 1 && okSegs < nSeg ? `（${okSegs}/${nSeg} 段成功）` : ''
         return { ok: true, issues, message: `识别完成，共 ${issues.length} 条候选${segStat}` }
+      } catch (err) {
+        return { ok: false, message: err instanceof Error ? err.message : String(err) }
+      }
+    }
+  )
+
+  // 定点 AI 分析：仅校验用户框选的区域（归一化矩形）。按送图基准裁剪「区域 + 留白」并放大后送模型，
+  // 返回坐标已换算回整页归一化（与 ai:annotate 同一坐标系，渲染层按归一化百分比绘制不感知裁剪）。
+  // 单区域单次请求：渲染层逐区域串行调用，失败由渲染层按区域标记重试，此处不切段。
+  ipcMain.handle(
+    'ai:annotateRegion',
+    async (
+      _e,
+      input: {
+        modelId: string
+        pageName: string
+        platformLabel: string
+        designDataUrl: string
+        shotDataUrl: string
+        skillGuides?: string[]
+        walkOptions?: WalkOptionsInput
+        region: { id: string; note?: string; x: number; y: number; width: number; height: number }
+      }
+    ): Promise<{ ok: boolean; issues?: AIAnnotation[]; message: string }> => {
+      try {
+        const model = getModel(input.modelId)
+        if (!model.vision) {
+          return { ok: false, message: '当前模型未开启「图像输入」，请到 AI 模型管理中更换或调整' }
+        }
+        if (!input.designDataUrl || !input.shotDataUrl) {
+          return { ok: false, message: '缺少设计稿或开发截图，无法识别' }
+        }
+        const r = input.region
+        if (!(r.width > 0 && r.height > 0)) {
+          return { ok: false, message: '区域框尺寸无效，请重新框选' }
+        }
+        // 技能 / 规范摘要注入与全图识别保持一致；另加定点模式规则收窄校验范围
+        const guides = (input.skillGuides ?? []).map((g) => g.trim()).filter(Boolean)
+        const generalPrompt = guides.length
+          ? ''
+          : generalChecklistPrompt(
+              normalizeTolerance(getConfigData()['walkTolerance'] as Partial<ToleranceConfig> | undefined)
+            )
+        const systemPrompt =
+          SYSTEM_PROMPT +
+          walkOptionsPrompt(input.walkOptions) +
+          generalPrompt +
+          skillGuidesPrompt(guides) +
+          TARGETED_REGION_PROMPT
+        // 与全图识别同一送图基准（宽 ≤1299 等比缩放），归一化矩形在基准图上裁剪
+        const designPre = constrainImageWidth(input.designDataUrl, '设计稿')
+        const shotPre = constrainImageWidth(input.shotDataUrl, '开发截图')
+        if (!designPre.W || !shotPre.W) {
+          return { ok: false, message: '图片尺寸解析失败，无法裁剪分析区域' }
+        }
+        const designCrop = cropRegion(designPre, r)
+        const shotCrop = cropRegion(shotPre, r)
+        const dimText = (img: RegionCrop): string => `（图片尺寸：${img.W}×${img.H} 像素）`
+        const note = (r.note ?? '').trim()
+        const noteText = note ? `\n区域备注（用户补充的校验要求，必须逐条核对）：${note}` : ''
+        const userText =
+          `页面名称：${input.pageName || '未命名页面'}\n端类型：${input.platformLabel || '未知'}\n` +
+          `本次为定点分析：两张图是用户框选的同一区域（含四周少量留白）的裁剪放大图，只校验该区域内的问题。` +
+          `第一张图 = 设计稿区域${dimText(designCrop)}，第二张图 = 开发实现截图区域${dimText(shotCrop)}。` +
+          `x1,y1,x2,y2 输出相对各自图片左上角的像素坐标（像素整数，不要归一化、不要 0~1000 虚拟坐标系），取值必须落在图片宽高范围内。` +
+          `${noteText}\n请按系统要求输出 JSON。`
+        // 每张图前插入文字标签（含像素尺寸），避免模型混淆两张图导致坐标画错位置
+        const content = [
+          { type: 'text', text: userText },
+          { type: 'text', text: `【第 1 张图：UI 设计稿区域${dimText(designCrop)}】所有 design 标注的坐标以这张图左上角为像素原点` },
+          { type: 'image_url', image_url: { url: designCrop.dataUrl } },
+          { type: 'text', text: `【第 2 张图：开发实现截图区域${dimText(shotCrop)}】所有 screenshot 标注的坐标以这张图左上角为像素原点` },
+          { type: 'image_url', image_url: { url: shotCrop.dataUrl } }
+        ]
+        const messages = [{ role: 'system', content: systemPrompt }, { role: 'user', content }]
+        // 流式接收 + 进度上报：与全图识别共用同一进度通道（渲染层按 pageName 匹配任务）
+        const startedAt = Date.now()
+        let lastEmit = 0
+        const chatOpts = {
+          stream: true as const,
+          idleMs: 60000,
+          onProgress: (chars: number): void => {
+            const now = Date.now()
+            if (now - lastEmit < 500) return // 节流 500ms
+            lastEmit = now
+            _e.sender.send('ai:annotate:progress', { pageName: input.pageName, elapsedMs: now - startedAt, chars })
+          }
+        }
+        const first = await callChat(model, messages, 16384, 600000, undefined, chatOpts)
+        let raw: unknown
+        try {
+          raw = extractJson(first.text).issues
+        } catch (parseErr) {
+          // 思考型模型把 max_tokens 耗在 reasoning 上导致截断时，携带「关闭思考」参数重试一次
+          if (first.finishReason !== 'length') throw parseErr
+          const retry = await callChat(
+            model,
+            messages,
+            16384,
+            600000,
+            { chat_template_kwargs: { enable_thinking: false } },
+            chatOpts
+          )
+          raw = extractJson(retry.text).issues
+        }
+        // 裁剪图归一化 → 整页归一化：先还原到送图基准像素并加上裁剪框偏移，再 ÷ 基准宽高
+        const segIssues = normalizeIssues(raw, {
+          design: segmentImageInfo(designCrop),
+          shot: segmentImageInfo(shotCrop)
+        })
+        const issues = segIssues.map((it) => {
+          const crop = it.targetImage === 'design' ? designCrop : shotCrop
+          const pre = it.targetImage === 'design' ? designPre : shotPre
+          const full = {
+            ...it,
+            x: clamp01((crop.left + it.x * crop.cropW) / pre.W),
+            y: clamp01((crop.top + it.y * crop.cropH) / pre.H),
+            width: clamp01((it.width * crop.cropW) / pre.W),
+            height: clamp01((it.height * crop.cropH) / pre.H)
+          }
+          console.log(
+            `[ai-coord] 定点回算 ${it.targetImage} 区域内归一化(${it.x.toFixed(4)},${it.y.toFixed(4)}) → 整页归一化(${full.x.toFixed(4)},${full.y.toFixed(4)})`
+          )
+          return full
+        })
+        return { ok: true, issues, message: `区域识别完成，共 ${issues.length} 条候选` }
       } catch (err) {
         return { ok: false, message: err instanceof Error ? err.message : String(err) }
       }

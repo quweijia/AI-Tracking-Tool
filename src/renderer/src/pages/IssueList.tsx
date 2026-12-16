@@ -25,7 +25,11 @@ export default function IssueList() {
   const { projectId, pageId } = useParams<{ projectId: string; pageId: string }>()
   const navigate = useNavigate()
   const issues = useLiveQuery(
-    () => db.issues.where('pageId').equals(pageId!).toArray(),
+    async () => {
+      const rows = await db.issues.where('pageId').equals(pageId!).toArray()
+      // 区域框（定点 AI 分析的范围标记）不是问题，不进问题清单
+      return rows.filter((i) => i.shape !== 'region')
+    },
     [pageId]
   )
 

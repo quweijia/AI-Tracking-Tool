@@ -1,7 +1,9 @@
 import Dexie, { type Table } from 'dexie'
 import {
   clearSoftDelete,
+  collectOccupiedNames,
   dedupeTrashName,
+  takeTrashNames,
   db,
   type IssueAttachment,
   type IssueStatus,
@@ -279,28 +281,40 @@ export async function deleteProductFolderCascade(folderId: string): Promise<void
  * 产品项目软删除（级联）：项目本体与其下全部文件夹（含子孙）、标注集、页面打同一批
  * deletedAt 标记；页面 Blob 直存库内随记录保留，标注/问题清单/访问记录不动。
  * 幂等：已是软删状态（deletedAt 非空）的记录保持原标记不覆盖。
+ * 同名避让（Finder 式删除交互）：名称与回收站同层已软删记录重名时自动加序号后缀（「xx 2」…）。
  */
 export async function softDeleteProductProjects(projectIds: string[], now?: number): Promise<void> {
   if (!projectIds.length) return
   const ts = now ?? Date.now()
+  const occupiedProjects = collectOccupiedNames(
+    await productDb.projects.filter((r) => !!r.deletedAt).toArray(),
+    () => '',
+    (r) => r.name
+  )
   const projects = (await productDb.projects.bulkGet(projectIds)).filter(
     (p): p is ProductProject => !!p && !p.deletedAt
   )
+  const projectNames = takeTrashNames(projects, occupiedProjects, () => '', (p) => p.name)
   await productDb.projects.bulkPut(
-    projects.map((p) => ({
+    projects.map((p, i) => ({
       ...p,
+      name: projectNames[i],
       deletedAt: ts,
       originalParentId: null,
       restoreOrder: p.sortNo ?? null,
       deletedInMode: 'product' as const
     }))
   )
-  const mark = <T extends { deletedAt?: number | null }>(rows: T[]) => rows.filter((r) => !r.deletedAt)
-  const folders = mark(await productDb.folders.where('projectId').anyOf(projectIds).toArray())
+  const folderRows = await productDb.folders.where('projectId').anyOf(projectIds).toArray()
+  const folderLoc = (f: ProductFolder) => `${f.projectId}|${f.parentId ?? ''}`
+  const occupiedFolders = collectOccupiedNames(folderRows, folderLoc, (r) => r.name)
+  const folders = folderRows.filter((f) => !f.deletedAt)
   if (folders.length) {
+    const folderNames = takeTrashNames(folders, occupiedFolders, folderLoc, (f) => f.name)
     await productDb.folders.bulkPut(
-      folders.map((f) => ({
+      folders.map((f, i) => ({
         ...f,
+        name: folderNames[i],
         deletedAt: ts,
         originalParentId: f.parentId ?? null,
         restoreOrder: f.sortNo ?? null,
@@ -308,11 +322,16 @@ export async function softDeleteProductProjects(projectIds: string[], now?: numb
       }))
     )
   }
-  const sets = mark(await productDb.sets.where('projectId').anyOf(projectIds).toArray())
+  const setRows = await productDb.sets.where('projectId').anyOf(projectIds).toArray()
+  const setLoc = (s: ProductAnnotationSet) => `${s.projectId}|${s.folderId ?? ''}`
+  const occupiedSets = collectOccupiedNames(setRows, setLoc, (r) => r.name)
+  const sets = setRows.filter((s) => !s.deletedAt)
   if (sets.length) {
+    const setNames = takeTrashNames(sets, occupiedSets, setLoc, (s) => s.name)
     await productDb.sets.bulkPut(
-      sets.map((s) => ({
+      sets.map((s, i) => ({
         ...s,
+        name: setNames[i],
         deletedAt: ts,
         originalParentId: s.folderId ?? null,
         restoreOrder: s.sortNo ?? null,
@@ -320,11 +339,16 @@ export async function softDeleteProductProjects(projectIds: string[], now?: numb
       }))
     )
   }
-  const pages = mark(await productDb.pages.where('projectId').anyOf(projectIds).toArray())
+  const pageRows = await productDb.pages.where('projectId').anyOf(projectIds).toArray()
+  const pageLoc = (p: ProductPage) => `${p.projectId}|${p.setId ?? p.folderId ?? ''}`
+  const occupiedPages = collectOccupiedNames(pageRows, pageLoc, (r) => r.name)
+  const pages = pageRows.filter((p) => !p.deletedAt)
   if (pages.length) {
+    const pageNames = takeTrashNames(pages, occupiedPages, pageLoc, (p) => p.name)
     await productDb.pages.bulkPut(
-      pages.map((p) => ({
+      pages.map((p, i) => ({
         ...p,
+        name: pageNames[i],
         deletedAt: ts,
         originalParentId: p.setId ?? p.folderId ?? null,
         restoreOrder: p.sortNo ?? null,
@@ -338,6 +362,7 @@ export async function softDeleteProductProjects(projectIds: string[], now?: numb
  * 产品文件夹软删除（级联）：BFS 收集全部子孙文件夹（防环，与 deleteProductFolderCascade
  * 同口径），连同树下标注集、集内页面与旧数据直挂文件夹的页面打同一批 deletedAt 标记。
  * 幂等：跳过已软删记录。
+ * 同名避让（Finder 式删除交互）：名称与回收站同层已软删记录重名时自动加序号后缀（「xx 2」…）。
  */
 export async function softDeleteProductFolders(folderIds: string[], now?: number): Promise<void> {
   if (!folderIds.length) return
@@ -355,13 +380,18 @@ export async function softDeleteProductFolders(folderIds: string[], now?: number
     frontier = children.map((f) => f.id)
     frontier.forEach((id) => seen.add(id))
   }
+  const folderRows = await productDb.folders.filter((r) => !!r.deletedAt).toArray()
+  const folderLoc = (f: ProductFolder) => `${f.projectId}|${f.parentId ?? ''}`
+  const occupiedFolders = collectOccupiedNames(folderRows, folderLoc, (r) => r.name)
   const folders = (await productDb.folders.bulkGet(allIds)).filter(
     (f): f is ProductFolder => !!f && !f.deletedAt
   )
   if (folders.length) {
+    const folderNames = takeTrashNames(folders, occupiedFolders, folderLoc, (f) => f.name)
     await productDb.folders.bulkPut(
-      folders.map((f) => ({
+      folders.map((f, i) => ({
         ...f,
+        name: folderNames[i],
         deletedAt: ts,
         originalParentId: f.parentId ?? null,
         restoreOrder: f.sortNo ?? null,
@@ -369,13 +399,17 @@ export async function softDeleteProductFolders(folderIds: string[], now?: number
       }))
     )
   }
-  const sets = (await productDb.sets.where('folderId').anyOf(allIds).toArray()).filter(
-    (s) => !s.deletedAt
-  )
+  // 标注集：占用集按 folderId 圈定（softDeleteProductFolders 不支持根层集删除，全部有 folderId）
+  const setRows = await productDb.sets.where('folderId').anyOf(allIds).toArray()
+  const setLoc = (s: ProductAnnotationSet) => `${s.projectId}|${s.folderId ?? ''}`
+  const occupiedSets = collectOccupiedNames(setRows, setLoc, (r) => r.name)
+  const sets = setRows.filter((s) => !s.deletedAt)
   if (sets.length) {
+    const setNames = takeTrashNames(sets, occupiedSets, setLoc, (s) => s.name)
     await productDb.sets.bulkPut(
-      sets.map((s) => ({
+      sets.map((s, i) => ({
         ...s,
+        name: setNames[i],
         deletedAt: ts,
         originalParentId: s.folderId ?? null,
         restoreOrder: s.sortNo ?? null,
@@ -389,12 +423,17 @@ export async function softDeleteProductFolders(folderIds: string[], now?: number
     ...(setIds.length ? await productDb.pages.where('setId').anyOf(setIds).toArray() : []),
     ...(await productDb.pages.where('folderId').anyOf(allIds).toArray())
   ]
+  const pageLoc = (p: ProductPage) => `${p.projectId}|${p.setId ?? p.folderId ?? ''}`
+  const occupiedPages = collectOccupiedNames(pageRows, pageLoc, (r) => r.name)
   const pageMap = new Map<string, ProductPage>()
   for (const p of pageRows) if (!p.deletedAt) pageMap.set(p.id, p)
   if (pageMap.size) {
+    const incoming = [...pageMap.values()]
+    const pageNames = takeTrashNames(incoming, occupiedPages, pageLoc, (p) => p.name)
     await productDb.pages.bulkPut(
-      [...pageMap.values()].map((p) => ({
+      incoming.map((p, i) => ({
         ...p,
+        name: pageNames[i],
         deletedAt: ts,
         originalParentId: p.setId ?? p.folderId ?? null,
         restoreOrder: p.sortNo ?? null,
@@ -404,7 +443,8 @@ export async function softDeleteProductFolders(folderIds: string[], now?: number
   }
 }
 
-/** 标注集软删除（级联）：集与其内全部页面打同一批 deletedAt 标记，标注/问题清单不动。幂等。 */
+/** 标注集软删除（级联）：集与其内全部页面打同一批 deletedAt 标记，标注/问题清单不动。幂等。
+ *  同名避让（Finder 式删除交互）：名称与回收站同层已软删标注集重名时自动加序号后缀（「xx 2」…） */
 export async function softDeleteProductSets(setIds: string[], now?: number): Promise<void> {
   if (!setIds.length) return
   const sets = (await productDb.sets.bulkGet(setIds)).filter(
@@ -412,9 +452,33 @@ export async function softDeleteProductSets(setIds: string[], now?: number): Pro
   )
   if (!sets.length) return
   const ts = now ?? Date.now()
+  const setLoc = (s: ProductAnnotationSet) => `${s.projectId}|${s.folderId ?? ''}`
+  // 占用集 = 同层（同文件夹；含根层 folderId 为空的标注集）已软删标注集的名称
+  const folderIds = [...new Set(sets.map((s) => s.folderId).filter((v): v is string => !!v))]
+  const projectIds = [...new Set(sets.map((s) => s.projectId))]
+  const occupied = collectOccupiedNames(
+    [
+      ...(folderIds.length
+        ? await productDb.sets
+            .where('folderId')
+            .anyOf(folderIds)
+            .filter((r) => !!r.deletedAt)
+            .toArray()
+        : []),
+      ...(await productDb.sets
+        .where('projectId')
+        .anyOf(projectIds)
+        .filter((r) => !!r.deletedAt && !r.folderId)
+        .toArray())
+    ],
+    setLoc,
+    (r) => r.name
+  )
+  const setNames = takeTrashNames(sets, occupied, setLoc, (s) => s.name)
   await productDb.sets.bulkPut(
-    sets.map((s) => ({
+    sets.map((s, i) => ({
       ...s,
+      name: setNames[i],
       deletedAt: ts,
       originalParentId: s.folderId ?? null,
       restoreOrder: s.sortNo ?? null,
@@ -425,9 +489,19 @@ export async function softDeleteProductSets(setIds: string[], now?: number): Pro
     (p) => !p.deletedAt
   )
   if (pages.length) {
+    const pageLoc = (p: ProductPage) => `${p.projectId}|${p.setId ?? p.folderId ?? ''}`
+    // 占用集 = 同集已软删页面的名称（软删页面与在用页面共用 name 字段避让）
+    const trashPages = await productDb.pages
+      .where('setId')
+      .anyOf(sets.map((s) => s.id))
+      .filter((r) => !!r.deletedAt)
+      .toArray()
+    const occupiedPages = collectOccupiedNames(trashPages, pageLoc, (r) => r.name)
+    const pageNames = takeTrashNames(pages, occupiedPages, pageLoc, (p) => p.name)
     await productDb.pages.bulkPut(
-      pages.map((p) => ({
+      pages.map((p, i) => ({
         ...p,
+        name: pageNames[i],
         deletedAt: ts,
         originalParentId: p.setId ?? p.folderId ?? null,
         restoreOrder: p.sortNo ?? null,

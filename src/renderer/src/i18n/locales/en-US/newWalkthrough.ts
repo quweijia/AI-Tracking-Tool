@@ -36,5 +36,8 @@ export default {
   screenshotAlt: 'Dev screenshot',
   uploaded: 'Uploaded',
   cancel: 'Cancel',
-  startWalkthrough: 'Start walkthrough'
+  startWalkthrough: 'Start walkthrough',
+  uploadHint: 'Drag an image here, or click then press ⌘V / Ctrl+V to paste from clipboard',
+  removeImage: 'Remove image',
+  pasteFailed: 'Failed to save the pasted image. Please try again'
 }

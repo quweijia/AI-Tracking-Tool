@@ -1,6 +1,6 @@
 /** 通用兜底 namespace（defaultNS）；各页面文案在各自 namespace 内维护 */
 export default {
-  appName: 'AI 走查工具',
+  appName: '视序 - AI 走查工作台',
   cancel: '取消',
   confirm: '确定',
   confirmAction: '确认操作',

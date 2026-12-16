@@ -18,6 +18,9 @@ import USelect from './USelect'
 import SourceBadge from './SourceBadge'
 import { confirmDialog } from './ConfirmDialog'
 
+/** 来源筛选 tab 取值（旧数据缺省 source 视为 manual） */
+type DrawerSource = 'structured' | 'visual' | 'targeted' | 'spec' | 'element' | 'a11y' | 'manual'
+
 interface Props {
   issues: Issue[]
   /** 点击卡片：在标注图上高亮闪烁对应标注（不弹详情） */
@@ -66,7 +69,7 @@ export default function IssueDrawer({ issues, onHighlight, onEdit, onReverify, o
   const [category, setCategory] = useState<Category>('spacing')
   const [targetImage, setTargetImage] = useState<TargetImage>('screenshot')
   /** 来源筛选（结构化/视觉/Token/清单/无障碍/手动）与折叠的分类组 */
-  const [sourceFilter, setSourceFilter] = useState<'all' | 'structured' | 'visual' | 'spec' | 'element' | 'a11y' | 'manual'>('all')
+  const [sourceFilter, setSourceFilter] = useState<'all' | DrawerSource>('all')
   /** 标注分类筛选（产品标注模式：替代来源筛选 tab） */
   const [categoryFilter, setCategoryFilter] = useState<'all' | Category>('all')
   const [collapsed, setCollapsed] = useState<Set<Category>>(new Set())
@@ -140,12 +143,13 @@ export default function IssueDrawer({ issues, onHighlight, onEdit, onReverify, o
   /** 本页实际出现的来源（来源 tab 与清除弹窗共用；旧数据缺省 source 视为手动） */
   const presentSources = Array.from(
     new Set(issues.map((i) => i.source ?? 'manual'))
-  ) as ('structured' | 'visual' | 'spec' | 'element' | 'a11y' | 'manual')[]
+  ) as DrawerSource[]
 
   /** 来源筛选 tab：出现 ≥2 个来源时才显示（全部来源 + 各来源 tab），单来源不显示；设计规范功能关闭时隐藏 Token tab */
   const visibleSources = (
     [
       ['visual', 'sourceVisual'],
+      ['targeted', 'sourceTargeted'],
       ['spec', 'sourceSpec'],
       ['element', 'sourceElement'],
       ['a11y', 'sourceA11y'],
@@ -153,15 +157,16 @@ export default function IssueDrawer({ issues, onHighlight, onEdit, onReverify, o
       ['manual', 'sourceManual']
     ] as const
   ).filter(([s]) => presentSources.includes(s) && (s !== 'spec' || specMenuOn))
-  const sourceTabs: { value: 'all' | 'structured' | 'visual' | 'spec' | 'element' | 'a11y' | 'manual'; label: string }[] =
+  const sourceTabs: { value: 'all' | DrawerSource; label: string }[] =
     visibleSources.length >= 2
       ? [{ value: 'all', label: t('sourceAll') }, ...visibleSources.map(([s, key]) => ({ value: s, label: t(key) }))]
       : []
 
   /** 清除类型弹窗用的来源标签（旧数据缺省 source 视为手动） */
-  const sourceLabels: Record<'structured' | 'visual' | 'spec' | 'element' | 'a11y' | 'manual', string> = {
+  const sourceLabels: Record<DrawerSource, string> = {
     structured: t('sourceStructuredFull'),
     visual: t('sourceVisualAI'),
+    targeted: t('sourceTargetedFull'),
     spec: t('sourceSpecFull'),
     element: t('sourceElementFull'),
     a11y: t('sourceA11yFull'),
@@ -456,7 +461,10 @@ export default function IssueDrawer({ issues, onHighlight, onEdit, onReverify, o
                       {sevLabel(issue.severity)}
                     </span>
                     <span className="drawer-cat">{catLabel(issue.category)}</span>
-                    {(issue.source === 'structured' || issue.source === 'visual' || issue.source === 'spec') && (
+                    {(issue.source === 'structured' ||
+                      issue.source === 'visual' ||
+                      issue.source === 'targeted' ||
+                      issue.source === 'spec') && (
                       <SourceBadge source={issue.source} />
                     )}
                     {issue.isAISuggested && (

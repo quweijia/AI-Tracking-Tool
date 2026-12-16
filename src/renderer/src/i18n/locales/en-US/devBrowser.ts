@@ -20,5 +20,21 @@ export default {
     'Page rendering has not updated for a long time; capture aborted to avoid duplicated content. Please retry',
   notLoaded: 'No page loaded',
   refresh: 'Refresh',
-  emptyUrlHint: 'Enter a dev environment page URL to load'
+  emptyUrlHint: 'Enter a dev environment page URL to load',
+  navBack: 'Back',
+  navForward: 'Forward',
+  navHardReload: 'Hard reload (with walkthrough session inject)',
+  addrPlaceholder: 'Type a URL and press Enter',
+  invalidUrl: 'Invalid or unsupported URL (only http/https allowed)',
+  navBlocked: 'Blocked unsupported navigation: {{url}}',
+  errDns: 'DNS resolution failed: check the URL spelling or your network connection',
+  errTimeout: 'Connection timed out: the server did not respond. Retry later or check the network',
+  errRefused: 'Connection refused: the target service is not running or the port is unreachable',
+  errReset: 'Connection reset: network interrupted or server error. Please retry',
+  errUnreachable: 'Network unreachable: check your network or proxy settings',
+  errSsl: 'SSL/TLS protocol error: the site encryption configuration is broken',
+  errCert: 'Site certificate check failed: certificate invalid or expired',
+  retryLoad: 'Retry',
+  navTip: 'Web view: type a URL and press Enter; the page stays fully interactive. It temporarily goes backstage during capture',
+  pickBusy: 'A pick is already in progress. Finish or cancel it first'
 }

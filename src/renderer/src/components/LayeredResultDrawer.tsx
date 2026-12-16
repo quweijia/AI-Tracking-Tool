@@ -32,6 +32,10 @@ export default function LayeredResultDrawer({ summary, onClose }: Props) {
             <span className="lr-stat-num">{summary.elementReported}</span>
             <span className="lr-stat-label">{t('reported')}</span>
           </div>
+          <div className="lr-stat">
+            <span className="lr-stat-num">{summary.styleReported}</span>
+            <span className="lr-stat-label">{t('styleItems')}</span>
+          </div>
         </div>
         <div className="confirm-drawer-list">
           {summary.items.length === 0 ? (
@@ -51,9 +55,11 @@ export default function LayeredResultDrawer({ summary, onClose }: Props) {
                   </div>
                   <ul className="confirm-pair-diffs">
                     <li>{it.description}</li>
-                    <li className="lr-meta">
-                      {t('deviation', { delta: it.delta.toFixed(1), ratio: Math.round(it.ratio * 10) / 10 })}
-                    </li>
+                    {it.ratio > 0 && (
+                      <li className="lr-meta">
+                        {t('deviation', { delta: it.delta.toFixed(1), ratio: Math.round(it.ratio * 10) / 10 })}
+                      </li>
+                    )}
                   </ul>
                 </div>
               </div>

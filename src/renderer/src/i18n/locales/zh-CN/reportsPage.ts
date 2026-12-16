@@ -18,6 +18,8 @@ export default {
   heroArtAlt: 'AI 插图',
   filterByProjectTitle: '按项目筛选报告',
   allProjects: '全部项目',
+  filterByStatusTitle: '按状态筛选报告',
+  statusAll: '全部状态',
   searchPlaceholder: '搜索报告名称、项目名称...',
   toggleView: '切换视图',
   gridView: '网格视图',

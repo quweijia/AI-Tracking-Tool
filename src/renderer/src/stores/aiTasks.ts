@@ -21,15 +21,29 @@ export interface AiTask {
   pageName: string
   /** 发起任务时所在的工作模式 */
   mode: AiTaskMode
+  /** 所属对比组（页面内多组对比；组切换时据此终止上组运行中的任务） */
+  groupId?: string
   status: AiTaskStatus
   message: string
   startedAt: number
 }
 
+/** 采集进行中的页面记录：开始走查发起采集 → 采集结果回传（此窗口内 AI 任务尚未注册，需单独跟踪，
+ *  「后台运行并离开 → 返回页面」时按钮才能显示进行中而非「开始走查」） */
+export interface CaptureRun {
+  pageId: string
+  startedAt: number
+}
+
 interface AiTasksState {
   tasks: AiTask[]
-  /** 新建任务，返回任务 id */
-  start: (pageId: string, projectId: string, pageName: string, mode: AiTaskMode) => string
+  captures: CaptureRun[]
+  /** 新建任务，返回任务 id（groupId：页面内多组对比时 stamp 当前组） */
+  start: (pageId: string, projectId: string, pageName: string, mode: AiTaskMode, groupId?: string) => string
+  /** 标记某页面采集开始（发起走查时） */
+  beginCapture: (pageId: string) => void
+  /** 标记某页面采集结束（采集结果回传时） */
+  endCapture: (pageId: string) => void
   /** 用户选择「中断任务」：正在等待的识别结果将被丢弃 */
   interrupt: (taskId: string) => void
   /** 更新某页面所有进行中任务的进度提示（流式接收字数/耗时） */
@@ -44,12 +58,18 @@ const genTaskId = (): string => `${Date.now()}-${Math.random().toString(36).slic
 
 export const useAiTasksStore = create<AiTasksState>((set, get) => ({
   tasks: [],
-  start: (pageId, projectId, pageName, mode) => {
+  captures: [],
+  beginCapture: (pageId) =>
+    set((s) => ({
+      captures: [...s.captures.filter((c) => c.pageId !== pageId), { pageId, startedAt: Date.now() }]
+    })),
+  endCapture: (pageId) => set((s) => ({ captures: s.captures.filter((c) => c.pageId !== pageId) })),
+  start: (pageId, projectId, pageName, mode, groupId) => {
     const id = genTaskId()
     set((s) => ({
       tasks: [
         ...s.tasks,
-        { id, pageId, projectId, pageName, mode, status: 'running', message: tr('running', 'aiTasks'), startedAt: Date.now() }
+        { id, pageId, projectId, pageName, mode, ...(groupId ? { groupId } : {}), status: 'running', message: tr('running', 'aiTasks'), startedAt: Date.now() }
       ]
     }))
     return id

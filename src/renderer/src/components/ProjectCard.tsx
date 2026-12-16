@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { Link } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
-import { db, IssueStatus, Project, platformList } from '../db'
+import { db, IssueStatus, Project, platformList, isRealIssue } from '../db'
 import { tr } from '../i18n'
 import { PlatformBadge } from './PlatformBadge'
 import { Skeleton } from './Skeleton'
@@ -84,7 +84,8 @@ export function useProjectStats(projectId: string) {
     const issues = pages.length
       ? await db.issues.where('pageId').anyOf(pages.map((p) => p.id)).toArray()
       : []
-    const reportable = issues.filter((i) => !(i.isAISuggested && !i.aiConfirmed))
+    // 区域框（定点分析范围）不是缺陷，不计入项目统计
+    const reportable = issues.filter((i) => isRealIssue(i) && !(i.isAISuggested && !i.aiConfirmed))
     const resolved = reportable.filter((i) => RESOLVED_STATUSES.includes(i.status)).length
     const proj = await db.projects.get(projectId)
     const latest = pages.reduce((m, p) => Math.max(m, p.createdAt), proj?.updatedAt ?? 0)

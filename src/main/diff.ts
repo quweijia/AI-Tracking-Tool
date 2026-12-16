@@ -4,6 +4,7 @@
  * - 跳过行高、字间距、字体族、描边、阴影、透明度等细节项与过小元素
  * - 每个匹配对只输出一条合并标注（N 项细节并入描述），避免同元素多框重叠
  * - 颜色类差异附带开发侧色值（colorHex），渲染为色值标注
+ * - 严重程度阈值随容差配置联动（容差倍数），换容差时分级语义随动
  */
 import type { MatchPair, StyleDiff, StructuredChecksConfig, ToleranceConfig } from '../shared/types'
 import { colorDeltaE, parseColor, rgbaLabel, rgbToHex } from '../shared/color'
@@ -21,6 +22,22 @@ const px = (v: number): string => `${Math.round(v * 100) / 100}px`
 
 function severityByRatio(ratio: number, major: number, minor: number): Severity {
   return ratio >= major ? 'major' : ratio >= minor ? 'minor' : 'suggestion'
+}
+
+/** 严重程度档位序（两套分级规则取更严档用） */
+const SEV_RANK: Record<Severity, number> = { major: 0, minor: 1, suggestion: 2 }
+
+/** 两档严重程度取更严 */
+function maxSeverity(a: Severity, b: Severity): Severity {
+  return SEV_RANK[a] <= SEV_RANK[b] ? a : b
+}
+
+/** 尺寸维保底分级：超容差 4× 以上 major、2× 以上 minor、其余 suggestion（默认容差 2 时 minor≥4px / major≥8px） */
+function tolFloorSeverity(diff: number, tolVal: number): Severity {
+  const base = Math.max(tolVal, 1)
+  if (diff >= base * 4) return 'major'
+  if (diff >= base * 2) return 'minor'
+  return 'suggestion'
 }
 
 const clamp01 = (v: number): number => Math.max(0, Math.min(1, v))
@@ -72,7 +89,7 @@ function diffPair(
     if (diff <= tol.size) return
     push({
       category: 'style',
-      severity: severityByRatio(diff / Math.max(dv, 1), 0.25, 0.12),
+      severity: maxSeverity(severityByRatio(diff / Math.max(dv, 1), 0.25, 0.12), tolFloorSeverity(diff, tol.size)),
       property: prop,
       label,
       designValue: px(dv),
@@ -88,7 +105,7 @@ function diffPair(
       if (diff <= tol.size) return
       push({
         category: 'style',
-        severity: severityByRatio(diff / Math.max(d.width, 1), 0.25, 0.12),
+        severity: maxSeverity(severityByRatio(diff / Math.max(d.width, 1), 0.25, 0.12), tolFloorSeverity(diff, tol.size)),
         property: 'width',
         label: '文字内容宽',
         designValue: px(d.width),
@@ -110,7 +127,7 @@ function diffPair(
     if (de === null || de <= tol.color) return
     push({
       category: 'color',
-      severity: severityByRatio(de, 15, 6),
+      severity: severityByRatio(de, tol.color * 2, tol.color),
       property,
       label,
       designValue: colorLabel(designColor),
@@ -131,7 +148,7 @@ function diffPair(
       if (diff > tol.typography) {
         push({
           category: 'typography',
-          severity: diff >= 4 ? 'major' : diff >= 2 ? 'minor' : 'suggestion',
+          severity: diff >= tol.typography * 2 ? 'major' : 'minor',
           property: 'font-size',
           label: '字号',
           designValue: px(d.fontSize),
@@ -160,7 +177,7 @@ function diffPair(
     if (diff <= tol.spacing) return
     push({
       category: 'spacing',
-      severity: diff >= 8 ? 'major' : diff >= 4 ? 'minor' : 'suggestion',
+      severity: diff >= tol.spacing * 2 ? 'major' : 'minor',
       property: prop,
       label,
       designValue: px(dv),
@@ -184,7 +201,8 @@ function diffPair(
     // 缺省（旧调用方未传 checks）= 完全旧行为；仅显式 radiusCheck: true 走增强
     const enhanced = checks?.radiusCheck === true
     // 旧行为阈值保留 Math.max(tol.radius, 2) 二次放宽；增强模式复用容差配置不再叠加
-    if (maxDiff > (enhanced ? tol.radius : Math.max(tol.radius, 2))) {
+    const radiusGate = enhanced ? tol.radius : Math.max(tol.radius, 2)
+    if (maxDiff > radiusGate) {
       const fmtR = (arr: number[]): string => {
         const all = arr.every((v) => Math.abs(v - arr[0]) < 0.01)
         return all ? px(arr[0]) : arr.map(px).join(' ')
@@ -207,7 +225,7 @@ function diffPair(
         if (enhanced && m.radiusPercent) notes.push('开发侧为百分比圆角，已按元素短边换算为 px 比对')
         push({
           category: 'style',
-          severity: maxDiff >= 6 ? 'major' : 'minor',
+          severity: maxDiff >= radiusGate * 3 ? 'major' : 'minor',
           property: 'border-radius',
           label: '圆角',
           designValue: fmtR(dr),

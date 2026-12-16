@@ -71,6 +71,9 @@ export default function BrowserPopupPage() {
   const captureMode = searchParams.get('mode') === 'capture'
   /** 采集用途：newPage=新建页面（来自项目详情页），replaceImage=替换画布图片（来自画布页 hover 按钮） */
   const capturePurpose = (searchParams.get('purpose') as 'newPage' | 'replaceImage') || 'newPage'
+  /** 报告查看模式（file:// 本地导出的 HTML 报告）：视口跟随窗口实际尺寸、缩放恒为 1，
+   * 报告内容铺满窗口（固定侧栏贴窗口边）；自动走查/采集模式仍按下发视口定宽缩放 */
+  const reportMode = /^file:\/\//i.test(initialUrl)
   console.log('[BrowserPopupPage] mode=search:', searchParams.get('mode'), 'captureMode:', captureMode, 'purpose:', capturePurpose, 'hash:', window.location.hash)
   const [marker, setMarker] = useState('')
   /** 登录流程状态文案（等待/保存中/已保存） */
@@ -187,13 +190,15 @@ export default function BrowserPopupPage() {
   }, [walkVp, t])
 
   const vp = useMemo(() => {
+    // 报告查看模式：视口 = 舞台实测尺寸（ResizeObserver 跟随窗口 resize 实时更新）
+    if (reportMode) return { width: clampW(stageWidth), height: clampVp(stageHeight) }
     if (vpKey === 'figma') {
       return walkVp ? { width: walkVp.width, height: walkVp.height } : { width: 1440, height: 900 }
     }
     const preset = VIEWPORT_PRESETS.find((p) => p.value === vpKey)
     if (preset && preset.value !== 'custom') return { width: preset.width, height: preset.height }
     return { width: clampW(customW), height: clampVp(customH) }
-  }, [vpKey, walkVp, customW, customH])
+  }, [reportMode, stageWidth, stageHeight, vpKey, walkVp, customW, customH])
 
   // 独立窗口：原生标题栏显示「内置浏览器」/「登录 · 内置浏览器」（覆盖 index.html 的应用标题）
   useEffect(() => {
@@ -212,8 +217,9 @@ export default function BrowserPopupPage() {
     return () => ro.disconnect()
   }, [])
 
-  /** 显示缩放：宽度撑满舞台、高度超出时按高度收敛；放大查看时整体乘以倍率（舞台可滚动看细节） */
-  const displayScale = Math.min(1, (stageWidth - 2) / vp.width, stageHeight / vp.height) * zoom
+  /** 显示缩放：报告模式恒 1（视口已等于舞台尺寸）；其余模式宽度撑满舞台、高度超出时按高度收敛；
+   * 放大查看时整体乘以倍率（舞台可滚动看细节） */
+  const displayScale = reportMode ? 1 : Math.min(1, (stageWidth - 2) / vp.width, stageHeight / vp.height) * zoom
 
   /** 归一化 URL：file:// 原样放行，其余自动补 http:// 并拦截应用自身地址（防嵌套假死） */
   const resolveUrl = (raw: string): string | null => {
@@ -338,75 +344,78 @@ export default function BrowserPopupPage() {
 
   return (
     <div className="browser-popup">
-      <div className="bp-topbar">
-        <span className="bp-title">{loginMode ? t('loginTitle') : t('builtinBrowser')}</span>
-        <input
-          className="input bp-url"
-          placeholder={t('urlPlaceholder')}
-          value={urlInput}
-          onChange={(e) => setUrlInput(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && load()}
-        />
-        {loginMode && (
+      {/* 报告查看模式（file:// 本地报告）不渲染顶栏：地址栏/刷新/标题均不需要，报告直接铺满窗口 */}
+      {!reportMode && (
+        <div className="bp-topbar">
+          <span className="bp-title">{loginMode ? t('loginTitle') : t('builtinBrowser')}</span>
           <input
-            className="input bp-marker"
-            placeholder={t('loginMarkerPlaceholder')}
-            title={t('loginMarker')}
-            value={marker}
-            onChange={(e) => setMarker(e.target.value)}
+            className="input bp-url"
+            placeholder={t('urlPlaceholder')}
+            value={urlInput}
+            onChange={(e) => setUrlInput(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && load()}
           />
-        )}
-        <button
-          className="btn-secondary"
-          disabled={!urlInput.trim()}
-          onClick={() => {
-            // 输入的 URL 与当前页不同 → 导航；相同 → 重新加载当前页
-            const next = resolveUrl(urlInput)
-            if (next && next !== loadedUrl) {
-              setPageLoaded(false)
-              setLoadedUrl(next)
-            } else {
-              devRef.current?.reload()
-            }
-          }}
-        >
-          {t('refresh')}
-        </button>
-        {!loginMode && (
-          <div className="bp-vp">
-            <USelect value={vpKey} onChange={setVpKey} options={vpOptions} />
-            {vpKey === 'custom' && (
-              <>
-                <span className="auto-walk-custom-vp">
-                  {t('widthLabel')}
-                  <input
-                    className="input input-sm"
-                    type="number"
-                    min={240}
-                    max={3840}
-                    value={customW}
-                    onChange={(e) => setCustomW(Number(e.target.value))}
-                  />
-                </span>
-                <span className="auto-walk-custom-vp">
-                  {t('heightLabel')}
-                  <input
-                    className="input input-sm"
-                    type="number"
-                    min={240}
-                    max={21600}
-                    value={customH}
-                    onChange={(e) => setCustomH(Number(e.target.value))}
-                  />
-                </span>
-              </>
-            )}
-          </div>
-        )}
-        {sending && <span className="bp-capturing">{t('capturing')}</span>}
-      </div>
+          {loginMode && (
+            <input
+              className="input bp-marker"
+              placeholder={t('loginMarkerPlaceholder')}
+              title={t('loginMarker')}
+              value={marker}
+              onChange={(e) => setMarker(e.target.value)}
+            />
+          )}
+          <button
+            className="btn-secondary"
+            disabled={!urlInput.trim()}
+            onClick={() => {
+              // 输入的 URL 与当前页不同 → 导航；相同 → 重新加载当前页
+              const next = resolveUrl(urlInput)
+              if (next && next !== loadedUrl) {
+                setPageLoaded(false)
+                setLoadedUrl(next)
+              } else {
+                devRef.current?.reload()
+              }
+            }}
+          >
+            {t('refresh')}
+          </button>
+          {!loginMode && (
+            <div className="bp-vp">
+              <USelect value={vpKey} onChange={setVpKey} options={vpOptions} />
+              {vpKey === 'custom' && (
+                <>
+                  <span className="auto-walk-custom-vp">
+                    {t('widthLabel')}
+                    <input
+                      className="input input-sm"
+                      type="number"
+                      min={240}
+                      max={3840}
+                      value={customW}
+                      onChange={(e) => setCustomW(Number(e.target.value))}
+                    />
+                  </span>
+                  <span className="auto-walk-custom-vp">
+                    {t('heightLabel')}
+                    <input
+                      className="input input-sm"
+                      type="number"
+                      min={240}
+                      max={21600}
+                      value={customH}
+                      onChange={(e) => setCustomH(Number(e.target.value))}
+                    />
+                  </span>
+                </>
+              )}
+            </div>
+          )}
+          {sending && <span className="bp-capturing">{t('capturing')}</span>}
+        </div>
+      )}
       {msg && <p className={`auto-walk-msg ${msg.ok ? 'ok' : 'err'} bp-msg`}>{msg.text}</p>}
-      <div ref={stageRef} className={`bp-stage${zoom > 1 ? ' bp-stage-zoom' : ''}`}>
+      <div ref={stageRef} className={`bp-stage${zoom > 1 ? ' bp-stage-zoom' : ''}${reportMode ? ' bp-stage-report' : ''}`}>
         <DevBrowser
           ref={devRef}
           url={loadedUrl}

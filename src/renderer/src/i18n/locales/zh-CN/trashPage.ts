@@ -9,6 +9,7 @@ export default {
   typeProject: '项目',
   typeFolder: '文件夹',
   typePage: '页面',
+  typeGroup: '对比组',
   typeReport: '报告',
   reportGroupSummary: '共 {{n}} 份报告',
   locationRoot: '根目录',

@@ -46,6 +46,63 @@ export default {
   aiDoneWithCount: 'AI recognition complete: {{n}} candidates. Review them one by one in the issue list',
   aiDoneNoDiff: 'AI recognition complete: no obvious differences found',
   close: 'Close',
+  /** Comparison group management bar (multi-group UI & dev screenshot compare) */
+  addGroup: 'New Group',
+  addGroupTip: 'Create a new UI & dev screenshot comparison group',
+  renameGroup: 'Rename',
+  deleteGroup: 'Delete Group',
+  groupDefaultName: 'Group {{n}}',
+  groupDeleteConfirm:
+    'Both screenshots, annotations and AI results of "{{name}}" will be removed, and the group moves to Trash (restorable). Delete this group?',
+  aiInterruptedSwitch: 'Group AI recognition terminated',
+  /** New comparison group modal */
+  groupCreateTitle: 'New Comparison Group',
+  groupCreateDesc:
+    'One group = 1 design screenshot (UI) + 1 dev screenshot (page snapshot). Annotations and AI results are isolated between groups.',
+  groupNameLabel: 'Group name',
+  groupNamePlaceholder: 'e.g. Login, Home Dialog, Profile',
+  groupPlatformLabel: 'Platform',
+  groupDesignLabel: 'Design (UI)',
+  groupShotLabel: 'Dev screenshot (page snapshot)',
+  groupChooseImage: 'Choose image',
+  groupChangeImage: 'Replace image',
+  /** Group create modal: image cells accept drag & drop and paste */
+  groupUploadHint: 'Drag an image here, or click and paste with ⌘/Ctrl+V',
+  groupPasteFailed: 'Failed to save image. Only PNG / JPG / WebP are supported',
+  /** Remove button at top-right of an uploaded image cell */
+  groupRemoveImage: 'Remove image',
+  /** Group tab context menu */
+  ctxMenuRename: 'Rename',
+  ctxMenuEditImages: 'Change images',
+  ctxMenuDelete: 'Delete group',
+  /** auto group context menu "Edit links" + auto-domain add/edit group modals (links, no images) */
+  ctxMenuEditLinks: 'Edit links',
+  autoCreateTitle: 'Add Comparison Group (Auto Walk)',
+  autoCreateDesc: 'Enter a Figma frame link and a dev page URL to create an auto-walk group; links and results are isolated between groups.',
+  autoFigmaLabel: 'Figma link',
+  autoFigmaPlaceholder: 'Paste a Figma frame link (https://www.figma.com/...)',
+  autoDevLabel: 'Dev URL',
+  autoDevPlaceholder: 'Paste the dev environment page URL (http://...)',
+  autoNeedFigma: 'Please enter the Figma frame link',
+  autoNeedDev: 'Please enter the dev page URL',
+  editLinksTitle: 'Edit links of "{{name}}"',
+  /** Edit group images modal (title with group name) */
+  editImagesTitle: 'Change images of "{{name}}"',
+  groupSavedToast: 'Group images updated',
+  groupNeedName: 'Please enter a group name',
+  groupNeedImages: 'Please choose design and dev screenshots',
+  groupCreating: 'Creating...',
+  groupCreateBtn: 'Create Group',
+  groupCreatedToast: 'Group "{{name}}" created',
+  /** Workbench empty state when the page is gone */
+  pageGone: 'Page not found or deleted',
+  /** Group bar empty state when all groups are deleted */
+  noGroupsTip: 'No comparison groups on this page. Restore from Trash or create a new one.',
+  /** Rename comparison group modal */
+  groupRenameTitle: 'Rename Comparison Group',
+  groupRenameNameRequired: 'Please enter a group name',
+  groupRenameDuplicate: 'Group name already exists',
+  groupRenameSave: 'Save',
   /** Confirm dialog when clicking again while recognition is running */
   aiRunningDialogTitle: 'AI recognition in progress',
   aiRunningDialogDesc: 'A recognition task is already running on this page. Keep waiting for the result, interrupt it, or interrupt and start a new recognition.',
@@ -85,6 +142,8 @@ export default {
   reuploadDesignTitle: 'Re-select the design image',
   reuploadShotTitle: 'Re-select the dev screenshot',
   reupload: 'Re-upload',
+  uploadDesignEmpty: 'Upload design image',
+  uploadShotEmpty: 'Upload dev screenshot',
   undo: 'Undo',
   redo: 'Redo',
   toolbarHintSuffix: '. Drag an existing annotation to move it; release to open its details',
@@ -104,5 +163,20 @@ export default {
   reupDesignFigmaFail: 'Failed to read the Figma design',
   cancel: 'Cancel',
   startWalkthrough: 'Start walkthrough',
-  walkWithoutSkill: 'Walk through without Skill'
+  walkWithoutSkill: 'Walk through without Skill',
+  /** Targeted AI analysis (verify manually annotated regions only) */
+  toolRegion: 'AI region',
+  toolRegionHint: 'AI targeted region: box the area for AI to compare closely; multiple boxes allowed. Double-click a region to add a note',
+  skillPickTargeted: 'Compare only manually annotated regions',
+  skillPickTargetedHint: 'Walk through all AI regions boxed on the canvas ({{n}} total); content outside is skipped',
+  skillPickSkillsTitle: 'Walkthrough skills',
+  startTargeted: 'Start targeted analysis ({{n}})',
+  regionNeedFirst: 'Draw a region to analyze first',
+  regionDeleteCascade: 'This region has {{n}} targeted findings. Deleting it also deletes them. Continue?',
+  regionDone: 'Targeted analysis finished: {{total}} region(s), {{n}} issue(s) found',
+  regionDoneWithFail: 'Targeted analysis finished: {{ok}} succeeded ({{n}} issue(s)), {{failed}} failed. Click "Retry" on the region box',
+  regionInterrupted: 'Targeted analysis interrupted',
+  regionRunningBlock: 'A targeted analysis is already running, please wait',
+  regionNeedImages: 'Upload the design and screenshot first',
+  regionProgress: 'Targeted analysis {{done}}/{{total}}'
 }

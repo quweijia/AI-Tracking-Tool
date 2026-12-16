@@ -1,13 +1,15 @@
 import { useLiveQuery } from 'dexie-react-hooks'
-import { useParams, Link, useNavigate } from 'react-router-dom'
-import { useEffect, useState } from 'react'
+import { useParams, Link, useNavigate, useSearchParams } from 'react-router-dom'
+import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { isReportableIssue } from '../../../shared/types'
 import {
   db,
   genId,
   softDeleteReports,
+  ensurePageGroups,
   Category,
+  CompareGroup,
   Issue,
   ReportRecord,
   CATEGORY_LABELS,
@@ -17,6 +19,8 @@ import {
   SHAPE_LABELS
 } from '../db'
 import { confirmDialog } from '../components/ConfirmDialog'
+import { inkFor } from '../components/AnnotationCanvas'
+import USelect from '../components/USelect'
 
 interface ReportIssue {
   id: string
@@ -135,7 +139,7 @@ function buildAnalysisHtml(issues: ReportIssue[], t: TranslateFn): string {
         .map((i) => {
           const s = i.aiSuggestion!
           return (
-            `<div class="sug-item"><span class="sug-no" style="background:${i.color || SEV_COLORS[i.severity] || '#2563eb'}">${i.no}</span>` +
+            `<div class="sug-item"><span class="sug-no" style="background:${i.color || SEV_COLORS[i.severity] || '#2563eb'};color:${inkFor(i.color || SEV_COLORS[i.severity] || '#2563eb')}">${i.no}</span>` +
             `<div class="sug-body"><div class="sug-title">${esc(i.description)}</div>` +
             `<div class="sug-row"><span class="sug-key">${t('analysis.sugCurrent')}</span><span class="sug-val">${esc(s.current)}</span></div>` +
             `<div class="sug-row"><span class="sug-key fix">${t('analysis.sugFix')}</span><span class="sug-val">${esc(s.fix)}</span></div>` +
@@ -167,8 +171,121 @@ const DOC_TARGET_KEYS: DocTargetKey[] = ['feishu', 'tencent', 'kingsoft']
 const filterReportable = (list: Issue[], includeOptional: boolean): Issue[] =>
   list.filter((i) => isReportableIssue(i, includeOptional))
 
+/** 禅道严重度按报告内最严重档自动计算：major→1 / minor→2 / suggestion→3 / 其他→4；Bug 优先级与严重度一致 */
+const calcZentaoSeverity = (list: Issue[]): number =>
+  list.some((i) => i.severity === 'major')
+    ? 1
+    : list.some((i) => i.severity === 'minor')
+      ? 2
+      : list.some((i) => i.severity === 'suggestion')
+        ? 3
+        : 4
+
+/** ===== 全部对比组合并报告外壳 =====
+ * 每组自带组名标题并独立分页（打印 / 另存 PDF 时每组从新页开始）；组内为完整交互式报告，
+ * 经 iframe srcdoc 装载，组与组之间样式脚本完全隔离；封面含组目录锚点，可快速跳转。 */
+function buildMergedReportHtml(opts: {
+  lang: string
+  labels: { title: string; projectLabel: string; generatedAtLabel: string; groupCountText: string }
+  projectName: string
+  groups: { name: string; html: string }[]
+}): string {
+  const escTag = (s: string) =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+  const toc = opts.groups
+    .map(
+      (g, i) =>
+        `<a class="mg-toc-item" href="#mg-${i}"><span class="mg-toc-no">${i + 1}</span>${escTag(g.name)}</a>`
+    )
+    .join('')
+  const sections = opts.groups
+    .map(
+      (g, i) =>
+        `<section class="mg-group" id="mg-${i}"><div class="mg-group-head"><span class="mg-group-no">${i + 1}</span><h2>${escTag(g.name)}</h2></div><iframe class="mg-frame" title="${escTag(g.name)}"></iframe></section>`
+    )
+    .join('\n')
+  // 组报告嵌入运行时脚本字符串：闭合 </script> 转义防止提前截断
+  const docsJson = JSON.stringify(opts.groups.map((g) => g.html))
+    .replace(/<\//g, '<\\/')
+    .replace(/\u2028|\u2029/g, '')
+  return `<!doctype html>
+<html lang="${escTag(opts.lang)}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escTag(opts.labels.title)}</title>
+<style>
+  :root { color-scheme: light }
+  * { box-sizing: border-box }
+  body { margin: 0; background: #f3f4f6; font-family: -apple-system, 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif; color: #1f2937 }
+  .mg-wrap { max-width: 1200px; margin: 0 auto; padding: 28px 20px 60px }
+  .mg-cover { background: #fff; border: 1px solid #e5e7eb; border-radius: 14px; padding: 26px 30px; margin-bottom: 18px }
+  .mg-cover h1 { margin: 0 0 10px; font-size: 24px }
+  .mg-cover .mg-meta { color: #667085; font-size: 13px; line-height: 1.9 }
+  .mg-toc { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px }
+  .mg-toc-item { display: inline-flex; align-items: center; gap: 7px; background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 999px; padding: 5px 12px; font-size: 13px; color: #2563eb; text-decoration: none }
+  .mg-toc-item:hover { background: #eff6ff }
+  .mg-toc-no { background: #2563eb; color: #fff; border-radius: 999px; min-width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 600 }
+  .mg-group { background: #fff; border: 1px solid #e5e7eb; border-radius: 14px; padding: 20px 20px 14px; margin-bottom: 20px; scroll-margin-top: 16px }
+  .mg-group-head { display: flex; align-items: center; gap: 10px; margin: 2px 2px 14px }
+  .mg-group-no { background: #2563eb; color: #fff; width: 22px; height: 22px; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700; flex-shrink: 0 }
+  .mg-group-head h2 { margin: 0; font-size: 17px }
+  .mg-frame { width: 100%; border: 0; display: block; height: 80vh; background: #fff }
+  @media print {
+    body { background: #fff }
+    .mg-wrap { max-width: none; padding: 0 }
+    .mg-cover { border: 0; border-radius: 0; padding: 0 0 16px }
+    .mg-group { border: 0; border-radius: 0; padding: 0; break-before: page; page-break-before: always }
+  }
+</style>
+</head>
+<body>
+<div class="mg-wrap">
+  <div class="mg-cover">
+    <h1>${escTag(opts.labels.title)}</h1>
+    <div class="mg-meta"><strong>${escTag(opts.labels.projectLabel)}</strong> ${escTag(opts.projectName)}　<strong>${escTag(opts.labels.generatedAtLabel)}</strong> ${escTag(new Date().toLocaleString('zh-CN'))}　${escTag(opts.labels.groupCountText)}</div>
+    <div class="mg-toc">${toc}</div>
+  </div>
+  ${sections}
+</div>
+<script>
+(function () {
+  var DOCS = ${docsJson};
+  var frames = document.querySelectorAll('.mg-frame');
+  for (var i = 0; i < frames.length; i++) {
+    (function (frame, idx) {
+      frame.addEventListener('load', function () {
+        try {
+          var d = frame.contentDocument;
+          if (d && d.documentElement) frame.style.height = d.documentElement.scrollHeight + 'px';
+        } catch (e) { /* 跨源时忽略自动高度 */ }
+      });
+      frame.srcdoc = DOCS[idx];
+    })(frames[i], i);
+  }
+})();
+</script>
+</body>
+</html>`
+}
+
 export default function ExportReport() {
-  const { t } = useTranslation('exportReport')
+  const { t, i18n } = useTranslation('exportReport')
+  /** 来源标签：定点分析（按手动区域框校验）与全图视觉比对着重区分 */
+  const sourceLabelOf = (i: Issue): string =>
+    i.source === 'structured'
+      ? t('sourceStructured')
+      : i.source === 'visual'
+        ? t('sourceVisual')
+        : i.source === 'targeted'
+          ? t('sourceTargeted')
+          : i.source === 'spec'
+            ? t('sourceSpec')
+            : i.source === 'element'
+              ? t('sourceElement')
+              : i.source === 'a11y'
+                ? t('sourceA11y')
+                : t('sourceManual')
   const { projectId, pageId } = useParams<{ projectId: string; pageId: string }>()
   const navigate = useNavigate()
   const project = useLiveQuery(() => db.projects.get(projectId!), [projectId])
@@ -185,16 +302,90 @@ export default function ExportReport() {
   /** 存在未审核 AI 候选时的继续导出确认弹窗 */
   const [showUnreviewed, setShowUnreviewed] = useState(false)
   /** 确认弹窗后要继续执行的动作 */
-  const [pendingAction, setPendingAction] = useState<'export' | 'feishu' | 'tencent'>('export')
+  const [pendingAction, setPendingAction] = useState<'export' | 'feishu' | 'tencent' | 'zentao'>('export')
   /** 飞书配置是否就绪 */
   const [feishuReady, setFeishuReady] = useState(false)
   const [feishuLoading, setFeishuLoading] = useState(false)
   /** 文档导出目标（飞书 / 腾讯 / 金山） */
   const [docTarget, setDocTarget] = useState<DocTargetKey>('feishu')
+  /** 各文档平台配置是否就绪（设置 → 应用授权 未配置的平台不出现在导出目标中） */
+  const [docReady, setDocReady] = useState<Record<DocTargetKey, boolean>>({
+    feishu: false,
+    tencent: false,
+    kingsoft: false
+  })
+  /** 禅道推送（设置 → 应用授权 配置 baseUrl/account/password 后显示） */
+  const [zentaoReady, setZentaoReady] = useState(false)
+  const [showZentaoPanel, setShowZentaoPanel] = useState(false)
+  const [zentaoLoading, setZentaoLoading] = useState(false)
+  const [ztOptionsLoading, setZtOptionsLoading] = useState(false)
+  const [ztProducts, setZtProducts] = useState<{ id: string; name: string }[]>([])
+  const [ztUsers, setZtUsers] = useState<{ id: string; name: string }[]>([])
+  const [ztExecutions, setZtExecutions] = useState<{ id: string; name: string }[]>([])
+  const [ztProductId, setZtProductId] = useState('')
+  const [ztAssignee, setZtAssignee] = useState('')
+  const [ztExecution, setZtExecution] = useState('')
+  /** 所属模块：跟随所属产品联动拉取，'0' 为根模块「/」 */
+  const [ztModules, setZtModules] = useState<{ id: string; name: string }[]>([])
+  const [ztModule, setZtModule] = useState('0')
+  /** 相关需求：跟随所属产品联动拉取，'0' 为不关联 */
+  const [ztStories, setZtStories] = useState<{ id: string; name: string }[]>([])
+  const [ztStory, setZtStory] = useState('0')
   /** 是否导出备选参考问题（P3）：默认不导出；开启后仅收录清单中已勾选的备选项（跟随 IssueDrawer 勾选状态） */
   const [includeOptional, setIncludeOptional] = useState(false)
+  /** ===== 对比组（一组 = 1 设计稿 + 1 开发截图；组为页面内实体）：导出 / 禅道推送范围选择 ===== */
+  const allGroups = useLiveQuery(
+    () => db.compareGroups.where('pageId').equals(pageId!).toArray(),
+    [pageId]
+  )
+  /** 本页未删除的对比组（创建时间升序，首个为默认组） */
+  const groupList = useMemo(
+    () => (allGroups ?? []).filter((g) => !g.deletedAt).sort((a, b) => a.createdAt - b.createdAt),
+    [allGroups]
+  )
+  // 默认组幂等迁移：旧页面直达导出页时补默认组（存量标注挂默认组）
+  useEffect(() => {
+    if (page?.id) void ensurePageGroups(page.id)
+  }, [page?.id])
+  /** 当前组：URL ?group= 指定（工作台跳转携带激活组），失效回退首个默认组 */
+  const [searchParams, setSearchParams] = useSearchParams()
+  const urlGroupId = searchParams.get('group') ?? ''
+  const activeGroupId = groupList.some((g) => g.id === urlGroupId)
+    ? urlGroupId
+    : (groupList[0]?.id ?? '')
+  const activeGroup = groupList.find((g) => g.id === activeGroupId)
+  const setActiveGroup = (id: string) => setSearchParams({ group: id }, { replace: true })
+  /** 当前组问题（旧数据兜底：无 groupId 的存量标注归首个默认组；已删组的问题不参与导出） */
+  const groupIssues = useMemo(
+    () =>
+      activeGroup
+        ? (issues ?? []).filter((i) => (i.groupId ?? groupList[0]?.id) === activeGroup.id)
+        : [],
+    [activeGroup, issues, groupList]
+  )
+  /** 导出范围：current 当前组（原有逻辑）/ all 全部组合并报告（分组分页，每组自带组名标题） */
+  const [exportScope, setExportScope] = useState<'current' | 'all'>('current')
+  /** 禅道推送范围：current 当前组（原有逻辑）/ all 全部组问题合并推送 */
+  const [ztScope, setZtScope] = useState<'current' | 'all'>('current')
+  /** 禅道面板严重度徽标：范围 = 全部组时按页面全量问题（每组问题均归属某组）计算，当前组沿用单组口径 */
+  const ztSevPreview = useMemo(
+    () =>
+      calcZentaoSeverity(
+        filterReportable(
+          ztScope === 'all' && groupList.length > 1 ? (issues ?? []) : groupIssues,
+          includeOptional
+        )
+      ),
+    [ztScope, groupList.length, issues, groupIssues, includeOptional]
+  )
   /** HTML 报告打开方式：跟随设置页「AI 任务默认浏览器」（builtin 内置浏览器弹窗 / system 系统浏览器） */
   const [browserMode, setBrowserMode] = useState<'builtin' | 'system'>('builtin')
+  /** 报告服务器是否已配置（设置 → 服务器配置），配置后可选「上传到服务器」 */
+  const [serverReady, setServerReady] = useState(false)
+  /** HTML 报告导出目标：local 本地保存 / server 上传报告服务器（记忆上次选择，存 config.reportExportDest） */
+  const [exportDest, setExportDest] = useState<'local' | 'server'>('local')
+  /** 一体式下拉（导出按钮右侧箭头）是否展开 */
+  const [destMenuOpen, setDestMenuOpen] = useState(false)
   /** 目标按钮文案（按当前语言构建） */
   const docTargets = DOC_TARGET_KEYS.map((key) => ({
     key,
@@ -202,27 +393,92 @@ export default function ExportReport() {
     btn: t(`docTarget.${key}.btn`),
     name: t(`docTarget.${key}.name`)
   }))
+  /** 配置就绪的目标 tab；当前生效目标（选中目标未配置时回落到第一个已配置目标） */
+  const readyTargets = docTargets.filter((d) => docReady[d.key])
+  const activeTarget = readyTargets.find((d) => d.key === docTarget) ?? readyTargets[0]
 
-  // 检查飞书配置 + 读取设置页「AI 任务默认浏览器」（HTML 报告打开方式跟随该设置）
+  // 检查各文档平台配置（决定导出目标 tab 显示哪些）+ 读取设置页「AI 任务默认浏览器」（HTML 报告打开方式跟随该设置）
   useEffect(() => {
     window.electronAPI.getConfig().then((cfg) => {
       const f = (cfg.feishu ?? {}) as { appId?: string; appSecret?: string }
+      const tc = (cfg.tencentDocs ?? {}) as Record<string, string | undefined>
+      const ks = (cfg.kingsoftDocs ?? {}) as Record<string, string | undefined>
+      const zt = (cfg.zentao ?? {}) as Record<string, string | undefined>
       setFeishuReady(!!f.appId && !!f.appSecret)
+      setDocReady({
+        feishu: !!f.appId && !!f.appSecret,
+        tencent: !!(tc.clientId && tc.accessToken && tc.openId),
+        kingsoft: !!(ks.appId && ks.appSecret)
+      })
+      setZentaoReady(!!zt.baseUrl && !!zt.account && !!zt.password)
+      // 回显上次推送选择（产品 / 指派人存 config.zentao）
+      setZtProductId(zt.lastProductId ?? '')
+      setZtAssignee(zt.lastAssignee ?? '')
       setBrowserMode((cfg['aiDefaultBrowser'] as string | undefined) === 'system' ? 'system' : 'builtin')
+      // 报告服务器（设置 → 服务器配置）+ 上次导出目标选择（服务器已配置才允许回显 server）
+      const rs = (cfg.reportServer ?? {}) as Record<string, string | undefined>
+      const rsReady = !!(rs.baseUrl ?? '').trim()
+      setServerReady(rsReady)
+      setExportDest((cfg['reportExportDest'] as string | undefined) === 'server' && rsReady ? 'server' : 'local')
     })
   }, [])
 
-  /** 生成交互式报告 HTML：图上标注可点击，研发可在报告里回应「已修复 / 无法修复」，全部回应后可导出研发修改报告 */
-  const generateReportHTML = async (imgOverride?: {
+  // 所属模块跟随产品联动：切产品时拉取该产品模块树（失败静默降级为仅根模块），选中重置为根模块
+  useEffect(() => {
+    if (!ztProductId) {
+      setZtModules([])
+      setZtModule('0')
+      return
+    }
+    let cancelled = false
+    setZtModule('0')
+    window.electronAPI
+      .zentaoGetModules(ztProductId)
+      .then((res) => {
+        if (!cancelled && res.ok) setZtModules(res.modules ?? [])
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [ztProductId])
+
+  // 相关需求跟随产品联动：切产品时拉取该产品需求列表（失败静默降级为隐藏下拉），选中重置为不关联
+  useEffect(() => {
+    if (!ztProductId) {
+      setZtStories([])
+      setZtStory('0')
+      return
+    }
+    let cancelled = false
+    setZtStory('0')
+    window.electronAPI
+      .zentaoGetStories(ztProductId)
+      .then((res) => {
+        if (!cancelled && res.ok) setZtStories(res.stories ?? [])
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [ztProductId])
+
+  /** 生成交互式报告 HTML：图上标注可点击，研发可在报告里回应「已修复 / 无法修复」，全部回应后可导出研发修改报告。
+   *  ctx 允许为「任意对比组」生成报告（全部组合并导出 / 禅道全部组推送复用同一模板）；缺省为当前组。 */
+  const generateReportHTML = async (
+    imgOverride?: {
       design?: string | null
       shot?: string | null
       walkDesign?: string | null
       walkShot?: string | null
-    }): Promise<string> => {
-    // 手动标注画布用手动上传图；自动走查画布用走查采集图（标注坐标基于各自图，分开渲染防止错位）
+    }, ctx?: { group: CompareGroup; issues: Issue[] }): Promise<string> => {
+    // ctx 指定目标对比组（合并导出 / 全部组推送用），缺省为当前组
+    const g = ctx?.group ?? activeGroup
+    const gi = ctx?.issues ?? groupIssues
+    // 手动标注画布用组内上传图；自动走查画布用页面级走查采集图（标注坐标基于各自图，分开渲染防止错位）
     const [rawDesign, rawShot, rawWalkDesign, rawWalkShot] = await Promise.all([
-      page?.designImagePath ? window.electronAPI.readImage(page.designImagePath) : null,
-      page?.screenshotPath ? window.electronAPI.readImage(page.screenshotPath) : null,
+      g?.designImagePath ? window.electronAPI.readImage(g.designImagePath) : null,
+      g?.screenshotPath ? window.electronAPI.readImage(g.screenshotPath) : null,
       page?.walkDesignPath ? window.electronAPI.readImage(page.walkDesignPath) : null,
       page?.walkShotPath ? window.electronAPI.readImage(page.walkShotPath) : null
     ])
@@ -232,7 +488,7 @@ export default function ExportReport() {
     const walkDesignImg = imgOverride?.walkDesign !== undefined ? imgOverride.walkDesign : rawWalkDesign
     const walkShotImg = imgOverride?.walkShot !== undefined ? imgOverride.walkShot : rawWalkShot
 
-    const sorted = [...(issues ?? [])].sort(
+    const sorted = [...(gi ?? [])].sort(
       (a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)
     )
     // 画布编号口径：全量标注（含未审核 AI 候选）按 imgSet 分组独立编号（manual/walk 各自 1..n），与编辑器画布序号一一对应
@@ -267,7 +523,27 @@ export default function ExportReport() {
         })
     )
 
-    const reportIssues: ReportIssue[] = reportable.map((issue, idx) => ({
+    const reportIssues: ReportIssue[] = reportable.map((issue, idx) => {
+      // 严重度归一化：旧数据/异常数据可能缺失或非法值，sev-* 类匹配不到会让序号徽章掉回主题蓝。
+      // 与产品标注报告口径对齐：缺省 minor；吸色标注属建议级记录，缺省 suggestion（与快速吸色直建一致）
+      const severity =
+        issue.severity === 'major' || issue.severity === 'minor' || issue.severity === 'suggestion'
+          ? issue.severity
+          : issue.shape === 'picker'
+            ? 'suggestion'
+            : 'minor'
+      // 吸色标注规范化（与产品标注报告同逻辑：取样色存取样字段、序号徽章按严重度着色）：
+      // 旧版快速吸色把取样色写进了自定义色字段 color，报告徽章会被自定义色（如白色）覆盖。
+      // 渲染时把孤立的 color 还原为对应画布侧取样字段，color 语义回归「用户显式自定义」
+      let color = issue.color
+      let sampleA = issue.sampleA
+      let sampleB = issue.sampleB
+      if ((issue.shape ?? 'rect') === 'picker' && color && !sampleA && !sampleB) {
+        if (issue.targetImage === 'design') sampleA = color
+        else sampleB = color
+        color = undefined
+      }
+      return {
       id: issue.id,
       no: noMap.get(issue.id) ?? idx + 1,
       shape: issue.shape ?? 'rect',
@@ -277,8 +553,8 @@ export default function ExportReport() {
       width: issue.width,
       height: issue.height,
       description: issue.description,
-      severity: issue.severity,
-      severityLabel: SEVERITY_LABELS[issue.severity],
+      severity,
+      severityLabel: SEVERITY_LABELS[severity],
       category: issue.category,
       categoryLabel: CATEGORY_LABELS[issue.category],
       status: issue.status,
@@ -286,26 +562,16 @@ export default function ExportReport() {
       targetLabel: issue.targetImage === 'design' ? t('design') : t('devScreenshot'),
       shapeLabel: SHAPE_LABELS[issue.shape ?? 'rect'],
       fixStatus: issue.fixStatus,
-      color: issue.color,
+      color,
       aiSuggestion: issue.aiSuggestion,
       measureValue: issue.measureValue,
-      sampleA: issue.sampleA,
-      sampleB: issue.sampleB,
+      sampleA,
+      sampleB,
       attachments: attachMap.get(issue.id),
-      sourceLabel:
-        issue.source === 'structured'
-          ? t('sourceStructured')
-          : issue.source === 'visual'
-            ? t('sourceVisual')
-            : issue.source === 'spec'
-              ? t('sourceSpec')
-              : issue.source === 'element'
-                ? t('sourceElement')
-                : issue.source === 'a11y'
-                  ? t('sourceA11y')
-                  : t('sourceManual'),
+      sourceLabel: sourceLabelOf(issue),
       imgSet: issue.imgSet ?? 'manual'
-    }))
+      }
+    })
 
     // 画布分组：手动标注用手动上传图，自动走查用走查采集图，两版并存时分两个区块展示
     const hasWalk = reportIssues.some((i) => i.imgSet === 'walk')
@@ -385,8 +651,12 @@ export default function ExportReport() {
       tagUnresponded: t('exportedHtml.tagUnresponded'),
       tagFixed: t('exportedHtml.tagFixed'),
       tagBlocked: t('exportedHtml.tagBlocked'),
+      tagUnfixed: t('exportedHtml.tagUnfixed'),
       tagDone: t('exportedHtml.tagDone'),
-      detailIssueNo: t('exportedHtml.detailIssueNo'),
+      detailSeverity: t('exportedHtml.detailSeverity'),
+      detailCategory: t('exportedHtml.detailCategory'),
+      detailSource: t('exportedHtml.detailSource'),
+      detailContent: t('exportedHtml.detailContent'),
       detailInfoTitle: t('exportedHtml.detailInfoTitle'),
       detailRespondTitle: t('exportedHtml.detailRespondTitle'),
       detailQuestion: t('exportedHtml.detailQuestion'),
@@ -428,6 +698,10 @@ export default function ExportReport() {
   .stat .num.done { color:var(--success); }
   .stat .num.blocked { color:var(--danger); }
   .stat .lbl { font-size:12px; color:var(--text-2); margin-top:4px; }
+  .stat.pickable { cursor:pointer; transition:border-color .15s, box-shadow .15s; }
+  .stat.pickable:hover { border-color:var(--primary); }
+  .stat.active { border-color:var(--primary); box-shadow:0 0 0 1px var(--primary) inset; }
+  .filter-empty { text-align:center; color:var(--text-2); padding:24px 0; }
   .canvas-card { background:var(--card-bg); border:1px solid var(--border); border-radius:var(--radius); overflow:hidden; margin-bottom:20px; box-shadow:var(--shadow-card); }
   .canvas-grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; align-items:start; margin-bottom:24px; }
   .canvas-grid .canvas-card { margin-bottom:0; }
@@ -472,6 +746,11 @@ export default function ExportReport() {
   .dp-row { display:flex; align-items:flex-start; gap:8px; padding:4px 0; font-size:12px; line-height:20px; }
   .dp-key { color:var(--text-2); flex-shrink:0; min-width:64px; }
   .dp-val { color:var(--text); word-break:break-all; }
+  /* 标注内容强调展示：加粗加黑，与普通字段值区分 */
+  .dp-strong { font-weight:700; color:#111827; }
+  /* 行内标签与纯文本同高（18px 行高 + 1px 上下内边距 = 20px），行距不再被标签撑大，
+     且与左侧字段名天然垂直居中 */
+  .dp-row .tag { line-height:18px; padding:1px 8px; }
   .dp-swatch { display:inline-flex; align-items:center; gap:8px; margin-right:12px; }
   .dp-dot { width:14px; height:14px; border-radius:4px; border:1px solid var(--border); flex-shrink:0; }
   .dp-chip { display:inline-block; padding:1px 8px; border-radius:var(--radius); background:color-mix(in srgb, var(--primary) 10%, transparent); color:var(--primary); font-size:11px; line-height:18px; margin:1px 4px 1px 0; }
@@ -482,16 +761,25 @@ export default function ExportReport() {
   #att-view { position:fixed; inset:0; z-index:40; background:rgba(16,24,40,.78); display:none; align-items:center; justify-content:center; cursor:zoom-out; }
   #att-view.show { display:flex; }
   #att-view img { max-width:88vw; max-height:88vh; border-radius:8px; box-shadow:var(--shadow-pop); background:#fff; transition:transform .12s ease; }
-  .mk-num { position:absolute; top:-11px; left:-11px; min-width:20px; height:20px; padding:0 4px; border-radius:999px; background:var(--mk-c); color:var(--mk-t,#fff); font-size:11px; font-weight:700; display:flex; align-items:center; justify-content:center; box-shadow:0 0 0 2px #fff; }
+  /* 附件大图左右翻页：多张附件时显示两侧箭头与右上角序号（键盘 ←/→ 同效） */
+  .att-nav { position:fixed; top:50%; transform:translateY(-50%); width:44px; height:44px; border-radius:50%; border:none; background:rgba(255,255,255,.14); color:#fff; font-size:26px; line-height:1; display:none; align-items:center; justify-content:center; cursor:pointer; user-select:none; }
+  #att-view.has-multi .att-nav { display:flex; }
+  .att-nav:hover { background:rgba(255,255,255,.26); }
+  .att-nav.prev { left:28px; }
+  .att-nav.next { right:28px; }
+  #att-count { position:fixed; top:20px; right:28px; color:rgba(255,255,255,.9); font-size:13px; font-weight:600; display:none; }
+  #att-view.has-multi #att-count { display:block; }
+  .mk-num { position:absolute; top:-11px; left:-11px; min-width:20px; height:20px; padding:0 4px; border-radius:999px; background:var(--mk-c); color:var(--mk-t,#fff); font-size:11px; font-weight:700; display:flex; align-items:center; justify-content:center; box-shadow:0 0 0 2px var(--mk-t,#fff); }
   /* 测量序号徽章：锚定线中点，数字对面一侧（mk-mh 水平线数字在上→序号在下；mk-mv 垂直线数字在右→序号在左） */
   .mk-mh .mk-num { top:6px; left:0; transform:translate(-50%,0); }
   .mk-mv .mk-num { top:0; left:-6px; transform:translate(-100%,-50%); }
-  .mk-pin { width:22px; height:22px; border-radius:50%; background:var(--mk-c); transform:translate(-50%,-50%); display:flex; align-items:center; justify-content:center; box-shadow:0 0 0 2px #fff, 0 2px 6px rgba(0,0,0,.25); }
+  .mk-pin { width:22px; height:22px; border-radius:50%; background:var(--mk-c); transform:translate(-50%,-50%); display:flex; align-items:center; justify-content:center; box-shadow:0 0 0 2px var(--mk-t,#fff), 0 2px 6px rgba(0,0,0,.25); }
   .mk-pin .mk-num { position:static; box-shadow:none; background:transparent; }
   /* 点位标注回应后：数字+对号并排，圆点改全角胶囊、宽度自适应 */
   .mk-pin.done, .mk-pin.blocked { width:auto; min-width:22px; border-radius:999px; padding:0; }
-  .mk-label { transform:translateY(-50%); background:rgba(255,255,255,.96); border:1.5px solid var(--mk-c); color:var(--mk-c); border-radius:999px; padding:2px 12px 2px 2px; font-size:12px; font-weight:600; max-width:280px; width:max-content; display:flex; align-items:center; gap:8px; }
-  .mk-label .mk-num { position:static; flex-shrink:0; }
+  /* 标注为自定义浅色（如白色）时文字/描边自动切深色（--mk-t 由渲染处按亮度写入），避免浅底浅字融合 */
+  .mk-label { transform:translateY(-50%); background:rgba(255,255,255,.96); border:1.5px solid var(--mk-t,var(--mk-c)); color:var(--mk-t,var(--mk-c)); border-radius:999px; padding:2px 12px 2px 2px; font-size:12px; font-weight:600; max-width:280px; width:max-content; display:flex; align-items:center; gap:8px; }
+  .mk-label .mk-num { position:relative; z-index:2; flex-shrink:0; top:auto; left:auto; }
   .mk-label .mk-text { white-space:pre-line; line-height:1.45; overflow-wrap:anywhere; }
   .mk:hover { filter:brightness(1.08); }
   /* 回应后数字+对号并排：保持全圆角胶囊形，仅增加内边距让内容不再挤 */
@@ -503,16 +791,20 @@ export default function ExportReport() {
   .rep-arrow-hit { stroke:transparent; stroke-width:14; fill:none; pointer-events:stroke; cursor:pointer; }
   /* 测量距离标注（主线/端点点击穿透：命中交给 14px 的 rep-measure-hit，避免交叉线挡住尺寸文字/序号点击） */
   .rep-measure { stroke:var(--mk-c); stroke-width:2; fill:none; pointer-events:none; }
-  .rep-measure-dot { fill:var(--mk-c); stroke:#fff; stroke-width:1.5; pointer-events:none; }
-  .rep-measure-label { fill:var(--mk-c); font-size:12.5px; font-weight:700; dominant-baseline:central; paint-order:stroke; stroke:#fff; stroke-width:4px; pointer-events:auto; cursor:pointer; }
+  .rep-measure-dot { fill:var(--mk-c); stroke:var(--mk-t,#fff); stroke-width:1.5; pointer-events:none; }
+  .rep-measure-label { fill:var(--mk-t,var(--mk-c)); font-size:12.5px; font-weight:700; dominant-baseline:central; paint-order:stroke; stroke:#fff; stroke-width:4px; pointer-events:auto; cursor:pointer; }
   .rep-measure-hit { stroke:transparent; stroke-width:14; fill:none; pointer-events:stroke; cursor:pointer; }
   /* 吸色取样标注 */
-  .mk-pick { display:flex; align-items:center; gap:8px; transform:translate(-8px,-50%); background:rgba(255,255,255,.96); border:1.5px solid var(--mk-c); border-radius:999px; padding:2px 12px 2px 4px; font-size:12px; font-weight:600; color:#1f2733; max-width:190px; width:max-content; }
-  .mk-pick .mk-num { position:static; flex-shrink:0; }
-  .mk-pick-chip { width:16px; height:16px; border-radius:50%; flex-shrink:0; box-shadow:0 0 0 1.5px #fff, 0 1px 3px rgba(0,0,0,.2); }
+  .mk-pick { display:flex; align-items:center; gap:8px; transform:translate(5px,-50%); background:rgba(255,255,255,.96); border:1.5px solid var(--mk-t,var(--mk-c)); border-radius:999px; padding:2px 12px 2px 4px; font-size:12px; font-weight:600; color:#1f2733; max-width:190px; width:max-content; z-index:0; }
+  .mk-pick .mk-num { position:relative; z-index:2; flex-shrink:0; top:auto; left:auto; }
+  .mk-pick-chip { width:16px; height:16px; border-radius:50%; flex-shrink:0; box-shadow:0 0 0 1.5px #fff, 0 0 0 2.5px rgba(31,39,51,.16), 0 1px 3px rgba(0,0,0,.2); }
   .mk-pick-text { line-height:1.35; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  /* 贴边翻转避让后的位置指引：标签右缘外侧小三角指向标记点，保证点位直观 */
-  .mk-label.flip::after, .mk-pick.flip::after { content:''; position:absolute; left:100%; top:50%; margin-top:-5px; border:5px solid transparent; border-left-color:var(--mk-c); }
+  /* 吸色气泡尖角：旋转 45° 的白底方块嵌在胶囊上层（经典聊天气泡尾巴）——方块左侧两条彩边即尾巴轮廓，白底盖断连接段胶囊边框，两条彩边恰好终止在胶囊圆弧上、浑然一体；贴右缘翻转时移到右端转 225° 朝右 */
+  .mk-pick-tip { position:absolute; left:-4px; top:50%; width:11.5px; height:11.5px; transform:translateY(-50%) rotate(45deg); background:#fff; border-left:1.5px solid var(--mk-t,var(--mk-c)); border-bottom:1.5px solid var(--mk-t,var(--mk-c)); z-index:1; }
+  .mk-pick.flip .mk-pick-tip { left:auto; right:-4px; transform:translateY(-50%) rotate(225deg); }
+  /* 文字标注气泡尾巴：与吸色胶囊同款 45° 白底方块（左侧两条彩边即尾巴轮廓，白底盖断胶囊边框融合），尖端落在标注点上 */
+  .mk-label-tip { position:absolute; left:-4px; top:50%; width:11.5px; height:11.5px; transform:translateY(-50%) rotate(45deg); background:#fff; border-left:1.5px solid var(--mk-t,var(--mk-c)); border-bottom:1.5px solid var(--mk-t,var(--mk-c)); z-index:1; }
+  .mk-label.flip .mk-label-tip { left:auto; right:-4px; transform:translateY(-50%) rotate(225deg); }
   /* 详情面板：右侧抽屉滑出，遮罩淡入淡出；内容按卡片分区 */
   .detail-mask { position:fixed; inset:0; background:rgba(16,24,40,.35); z-index:19; opacity:0; pointer-events:none; transition:opacity .22s ease; }
   .detail-mask.show { opacity:1; pointer-events:auto; }
@@ -523,7 +815,8 @@ export default function ExportReport() {
   .detail-panel.as-modal.show { opacity:1; transform:translate(-50%,-50%); pointer-events:auto; }
   .hidden { display:none !important; }
   .dp-head { display:flex; align-items:flex-start; gap:12px; margin-bottom:16px; }
-  .dp-no { width:28px; height:28px; border-radius:8px; color:#fff; font-size:13px; font-weight:700; display:flex; align-items:center; justify-content:center; flex-shrink:0; background:var(--primary); box-shadow:0 1px 3px rgba(16,24,40,.18); }
+  /* 详情序号徽章：浅色标注（如白色）时文字色由渲染处按亮度写入，描边保证与白卡背景区分 */
+  .dp-no { width:28px; height:28px; border-radius:8px; color:#fff; font-size:13px; font-weight:700; display:flex; align-items:center; justify-content:center; flex-shrink:0; background:var(--primary); box-shadow:0 0 0 1px rgba(16,24,40,.10), 0 1px 3px rgba(16,24,40,.18); }
   .dp-no.sev-major { background:var(--anno-major); } .dp-no.sev-minor { background:var(--anno-minor); } .dp-no.sev-suggestion { background:var(--anno-suggestion); }
   .dp-no.done { background:var(--success); } .dp-no.blocked { background:var(--danger); }
   .dp-head-main { flex:1; min-width:0; }
@@ -534,30 +827,34 @@ export default function ExportReport() {
   .dp-card { background:var(--card-bg); border:1px solid var(--border); border-radius:var(--radius); padding:16px; margin-bottom:12px; box-shadow:var(--shadow-card); }
   .dp-card-label { font-size:11px; font-weight:600; color:var(--text-2); letter-spacing:.02em; margin-bottom:8px; }
   .dp-card:last-child { margin-bottom:0; }
-  .dp-meta { display:flex; flex-wrap:wrap; gap:8px; }
   .tag { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:500; white-space:nowrap; }
   .tag.sev-major { background:var(--danger-soft); color:var(--anno-major); } .tag.sev-minor { background:var(--warning-soft); color:var(--anno-minor-text); } .tag.sev-suggestion { background:var(--fill); color:var(--anno-suggestion); }
-  .tag.plain { background:var(--fill); color:var(--text-2); }
   .tag.st-pending { background:var(--primary-soft); color:var(--primary); }
   .tag.st-fixed { background:var(--success-soft); color:var(--success-text); }
-  .dp-q { font-size:14px; font-weight:600; margin:0 0 12px; }
-  .dp-actions { display:flex; gap:12px; }
+  .dp-q { font-size:11px; font-weight:600; color:var(--text-2); letter-spacing:.02em; margin:0 0 12px; }
+  .dp-actions { display:flex; gap:8px; }
+  .dp-actions .btn { flex:1; }
   .btn { padding:8px 16px; border-radius:var(--radius-sm); font-size:13px; font-weight:500; cursor:pointer; border:1px solid transparent; }
   .btn-primary { background:var(--primary); color:#fff; }
   .btn-primary:hover { background:var(--primary-dark); }
+  /* 回应操作「已修复」：蓝色描边幽灵样式，不使用蓝色填充 */
+  .btn-ghost-primary { background:var(--card-bg); color:var(--primary); border-color:var(--primary); }
+  .btn-ghost-primary:hover { background:var(--primary-soft); }
   .btn-ghost-danger { background:var(--card-bg); color:var(--danger); border-color:#f2c1c1; }
   .btn-ghost-danger:hover { background:#fef2f2; }
-  .btn-text { background:none; border:none; color:var(--primary); font-size:13px; cursor:pointer; padding:0; margin-top:12px; }
+  .btn-text { background:none; border:none; color:var(--primary); font-size:13px; cursor:pointer; padding:0; }
   .dp-actions .btn-ghost { background:var(--card-bg); border:1px solid var(--border); color:var(--text-2); }
   .block-form { margin-top:12px; display:flex; flex-direction:column; gap:8px; }
   .block-form textarea { width:100%; min-height:76px; padding:12px; border:1px solid var(--border-strong); border-radius:var(--radius-sm); font-size:13px; font-family:inherit; resize:vertical; outline:none; }
   .block-form textarea:focus { border-color:var(--primary); }
   .block-form .btn { align-self:flex-start; }
-  .dp-state { border-radius:var(--radius); padding:12px 16px; font-size:14px; font-weight:600; margin:0 0 4px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .dp-state { border-radius:var(--radius-sm); padding:10px 12px; font-size:13px; font-weight:600; margin:0 0 12px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
   .dp-state.done { background:var(--success-soft); color:var(--success-text); }
   .dp-state.blocked { background:var(--danger-soft); color:var(--danger); }
-  .dp-time { font-size:12px; font-weight:400; opacity:.8; }
-  .dp-reason { font-size:13px; color:var(--text); background:var(--fill-soft); border:1px solid var(--border); border-radius:var(--radius-sm); padding:12px 12px; margin-top:8px; line-height:1.7; }
+  .dp-state.pending { background:var(--primary-soft); color:var(--primary); }
+  .dp-state.pending::before { content:''; width:8px; height:8px; border-radius:50%; background:currentColor; opacity:.5; }
+  .dp-time { margin-left:auto; font-size:12px; font-weight:400; opacity:.8; }
+  .dp-reason { font-size:13px; color:var(--text); background:var(--fill-soft); border:1px solid var(--border); border-radius:var(--radius-sm); padding:12px 12px; margin:0 0 12px; line-height:1.7; }
   .btn-export { padding:8px 16px; border-radius:var(--radius-sm); font-size:13px; font-weight:500; cursor:pointer; border:1px solid transparent; background:var(--primary); color:#fff; }
   .btn-export:disabled { background:#b8ccf7; cursor:not-allowed; }
   /* 导出确认弹窗 */
@@ -573,6 +870,11 @@ export default function ExportReport() {
   .issue-table-wrap th, .issue-table-wrap td { padding:12px 16px; border-bottom:1px solid var(--border); font-size:13px; text-align:left; vertical-align:top; }
   .issue-table-wrap tr:last-child td { border-bottom:none; }
   .issue-table-wrap th { background:var(--surface-inset); color:var(--text-2); font-size:12px; font-weight:600; white-space:nowrap; }
+  /* 序号/严重度表头可点击排序：箭头指示当前方向 */
+  .issue-table-wrap th.th-sort { cursor:pointer; user-select:none; }
+  .issue-table-wrap th.th-sort:hover { color:var(--text); }
+  .issue-table-wrap th.th-sort.active { color:var(--primary); }
+  .issue-table-wrap .sort-arrow { font-size:9px; margin-left:3px; }
   .issue-table-wrap .tag { white-space:nowrap; }
   .issue-table-wrap tbody tr { cursor:pointer; }
   .issue-table-wrap tbody tr:hover { background:#f8faff; }
@@ -642,7 +944,7 @@ export default function ExportReport() {
 <div id="detail-mask" class="detail-mask" onclick="closeDetail()"></div>
 <aside id="detail-panel" class="detail-panel"></aside>
 
-<div id="att-view" onclick="closeAttach()"><img id="att-view-img" alt=""></div>
+<div id="att-view" onclick="closeAttach()"><img id="att-view-img" alt=""><button class="att-nav prev" onclick="event.stopPropagation();stepAttach(-1)">‹</button><button class="att-nav next" onclick="event.stopPropagation();stepAttach(1)">›</button><span id="att-count"></span></div>
 
 <div id="export-confirm" class="modal-mask-rc hidden">
   <div class="modal-rc">
@@ -737,16 +1039,18 @@ function avoidOverflow(el, layer, shape) {
   if (el.classList) {
     if (flipX) el.classList.add('flip'); else el.classList.remove('flip');
   }
-  if (shape === 'picker') {
-    el.style.transform = flipX ? 'translate(calc(-100% + 7px), -50%)' : 'translate(-7px, -50%)';
+  // 文字标注与吸色胶囊同款聊天气泡尾巴：胶囊外移 5px 让尾巴尖端正好落在标注点上；贴右缘翻转到点位左侧时尾巴朝右
+  var tailed = shape === 'picker' || shape === 'text';
+  if (tailed) {
+    el.style.transform = flipX ? 'translate(calc(-100% - 5px), -50%)' : 'translate(5px, -50%)';
   } else {
     el.style.transform = flipX ? 'translate(-100%, -50%)' : 'translate(0, -50%)';
   }
   box = el.getBoundingClientRect();
   if (box.top - rect.top < 0) {
-    el.style.transform = shape === 'picker' ? 'translate(-7px, 0)' : (flipX ? 'translate(-100%, 0)' : 'translate(0, 0)');
+    el.style.transform = tailed ? (flipX ? 'translate(calc(-100% - 5px), 0)' : 'translate(5px, 0)') : (flipX ? 'translate(-100%, 0)' : 'translate(0, 0)');
   } else if (box.bottom - rect.top > rect.height) {
-    el.style.transform = shape === 'picker' ? 'translate(-7px, -100%)' : (flipX ? 'translate(-100%, -100%)' : 'translate(0, -100%)');
+    el.style.transform = tailed ? (flipX ? 'translate(calc(-100% - 5px), -100%)' : 'translate(5px, -100%)') : (flipX ? 'translate(-100%, -100%)' : 'translate(0, -100%)');
   }
 }
 
@@ -757,6 +1061,8 @@ function buildMarkers() {
     layer.innerHTML = '';
     DATA.issues.forEach(function (i) {
       if (canvasKey(i) !== key) return;
+      // 顶部统计卡片筛选联动：非当前状态的问题不在画布上图示（再点当前卡片还原全部）
+      if (curFilter !== 'all' && stateOfIssue(i) !== curFilter) return;
       var shape = i.shape || 'rect';
       // 与工具内画布口径一致：无坐标的清单问题不上图（在明细清单中查看）
       if (!(shape === 'point' || shape === 'text' || shape === 'picker' || shape === 'measure' || i.width !== 0 || i.height !== 0)) return;
@@ -780,16 +1086,19 @@ function buildMarkers() {
         el.className = 'mk mk-label sev-' + i.severity + stateClass(i);
         el.style.left = (i.x * 100) + '%';
         el.style.top = (i.y * 100) + '%';
-        el.innerHTML = '<span class="mk-num">' + i.no + '</span><span class="mk-text">' + esc(i.description) + '</span>';
+        el.innerHTML = '<i class="mk-label-tip"></i><span class="mk-num">' + i.no + '</span><span class="mk-text">' + esc(i.description) + '</span>';
       } else if (shape === 'picker') {
         el = document.createElement('div');
         el.className = 'mk mk-pick sev-' + i.severity + stateClass(i);
         el.style.left = (i.x * 100) + '%';
         el.style.top = (i.y * 100) + '%';
-        var chipHex = i.sampleA || i.sampleB || '#3b82f6';
-        var pickLine = i.sampleA ? T.pickDesign + ' ' + i.sampleA : (i.sampleB ? T.pickDev + ' ' + i.sampleB : esc(i.description));
-        if (i.sampleA && i.sampleB) pickLine += '<br>' + T.pickDev + ' ' + i.sampleB;
-        el.innerHTML = '<span class="mk-num">' + i.no + '</span><span class="mk-pick-chip" style="background:' + chipHex + '"></span><span class="mk-pick-text">' + pickLine + '</span>';
+        // 色片取值统一逻辑（与产品标注报告一致：色片始终显示真实取样色）：取样色优先（AI 双取样/快速吸色），
+        // 其次自定义色，再从描述提取色值兜底（旧版快速吸色只把色值写进了描述），最后才是兜底蓝
+        var descHex = (function () { var m = /#[0-9a-fA-F]{3,8}\b/.exec(i.description || ''); return m ? m[0] : ''; })();
+        var chipHex = i.sampleA || i.sampleB || i.color || descHex || '#3b82f6';
+        // 与产品标注报告吸色胶囊文案统一：只展示纯色值（双取样时上下两行），不带「设计/开发」前缀
+        var pickLine = i.sampleA && i.sampleB ? i.sampleA + '<br>' + i.sampleB : (i.sampleA || i.sampleB || i.color || esc(i.description));
+        el.innerHTML = '<i class="mk-pick-tip"></i><span class="mk-num">' + i.no + '</span><span class="mk-pick-chip" style="background:' + chipHex + '"></span><span class="mk-pick-text">' + pickLine + '</span>';
       } else if (shape === 'measure') {
         // 测量序号徽章：放到尺寸数字的另一侧（垂直线数字在右→序号在左；水平线数字在上→序号在下），不挡起点的线
         var mv = Math.abs(i.width) < Math.abs(i.height);
@@ -806,9 +1115,9 @@ function buildMarkers() {
         el.style.top = ((i.y + i.height / 2) * 100) + '%';
         el.innerHTML = '<span class="mk-num">' + i.no + '</span>';
       }
+      var cc = mkColor(i);
       if (el) {
         // 序号底色统一跟自定义色（含测量徽章）；浅色底时文字自动切深色保证可读；回应后由状态类变绿/红
-        var cc = mkColor(i);
         if (cc) {
           el.style.setProperty('--mk-c', cc);
           el.style.setProperty('--mk-t', numInk(cc));
@@ -842,6 +1151,8 @@ function drawArrows(target) {
   var ns = 'http://www.w3.org/2000/svg';
   DATA.issues.forEach(function (i) {
     if (canvasKey(i) !== target) return;
+    // 顶部统计卡片筛选联动：非当前状态的问题不画 SVG 线体/测量线（与 HTML 标注层同步）
+    if (curFilter !== 'all' && stateOfIssue(i) !== curFilter) return;
     var shape = i.shape || 'rect';
     var x1, y1, x2, y2, cls, cc, num, hit;
     if (shape === 'measure') {
@@ -883,12 +1194,15 @@ function drawArrows(target) {
       hit.setAttribute('class', 'rep-measure-hit');
       hit.setAttribute('data-id', i.id);
       svg.appendChild(hit);
-      // 自定义颜色时线/两端短线用自定义色（无法修复后仍保持自定义色）；已修复后去掉内联色，由状态类接管变绿；尺寸文字不跟随（白色文字会与白描边融合）
+      // 自定义颜色时线/两端短线用自定义色（无法修复后仍保持自定义色）；已修复后去掉内联色，由状态类接管变绿；
+      // 尺寸文字跟随标注色，浅色标注（如白色）时文字自动切深色（numInk），白描边晕圈保证可读
       cc = i.color || null;
       if (stateClass(i) === ' done') cc = null;
       if (cc) {
         mline.style.setProperty('--mk-c', cc);
-        mticks.forEach(function (n) { n.style.setProperty('--mk-c', cc); });
+        mticks.forEach(function (n) { n.style.setProperty('--mk-c', cc); n.style.setProperty('--mk-t', numInk(cc)); });
+        // 测量文字落在白色晕圈上：浅色标注（如白色）文字切深色；深/中色保持标注色（避免白字融进白晕圈）
+        if (numInk(cc) === '#334155') label.style.setProperty('--mk-t', '#334155');
       }
       return;
     }
@@ -931,30 +1245,87 @@ function drawArrows(target) {
   };
 }
 
+/** 问题状态口径（与统计卡片数字一致）：回应已修复或工具内已标记 fixed → fixed；回应无法修复 → blocked；其余 → 待修复 */
+function stateOfIssue(i) {
+  var s = stateOf(i);
+  if (s === 'fixed' || i.status === 'fixed') return 'fixed';
+  if (s === 'blocked') return 'blocked';
+  return 'pending';
+}
+// 顶部统计卡片筛选状态：all=全部；再点当前卡片还原全部
+var curFilter = 'all';
+function setFilter(f) {
+  curFilter = curFilter === f ? 'all' : f;
+  renderStats();
+  buildMarkers(); // 图上标注（含 SVG 箭头/测量线）随筛选同步显示或隐藏
+  renderTable();
+}
+/** 单张统计卡片：可点击筛选，当前筛选高亮 */
+function statCard(f, n, cls, label) {
+  return '<div class="stat pickable' + (curFilter === f ? ' active' : '') + '" data-filter="' + f + '" onclick="setFilter(\\'' + f + '\\')"><div class="num ' + cls + '">' + n + '</div><div class="lbl">' + label + '</div></div>';
+}
 function renderStats() {
   var total = DATA.issues.length, done = 0, blocked = 0, pend = 0;
   DATA.issues.forEach(function (i) {
-    var s = stateOf(i);
-    if (s === 'fixed' || i.status === 'fixed') done++;
-    else if (s === 'blocked') blocked++;
+    var st = stateOfIssue(i);
+    if (st === 'fixed') done++;
+    else if (st === 'blocked') blocked++;
     else pend++;
   });
   document.getElementById('stats').innerHTML =
-    '<div class="stat"><div class="num">' + total + '</div><div class="lbl">' + T.statTotal + '</div></div>' +
-    '<div class="stat"><div class="num pend">' + pend + '</div><div class="lbl">' + T.statPending + '</div></div>' +
-    '<div class="stat"><div class="num done">' + done + '</div><div class="lbl">' + T.statFixed + '</div></div>' +
-    '<div class="stat"><div class="num blocked">' + blocked + '</div><div class="lbl">' + T.statBlocked + '</div></div>';
+    statCard('all', total, '', T.statTotal) +
+    statCard('pending', pend, 'pend', T.statPending) +
+    statCard('fixed', done, 'done', T.statFixed) +
+    statCard('blocked', blocked, 'blocked', T.statBlocked);
   var btn = document.getElementById('btn-export-summary');
   btn.disabled = false;
   btn.title = allResponded() ? T.exportDevReport : T.btnExportUnresponded.replace('{n}', pend);
 }
 
 /** 问题明细清单：列出全部问题（含无坐标未上图），行可点击打开详情 */
+/** 明细表排序状态：default=导出默认顺序；no/sev=按序号/严重度（升: 严重→轻微），同列再点切换升降 */
+var tblSort = { key: 'default', dir: 1 };
+
+/** 表头排序切换：同列反转方向，换列重置为升序 */
+function toggleSort(key) {
+  if (tblSort.key === key) tblSort.dir = -tblSort.dir;
+  else { tblSort.key = key; tblSort.dir = 1; }
+  renderTable();
+}
+
+/** 可排序表头单元格：含 ▲/▼ 方向指示 */
+function thSort(key, label, width) {
+  var on = tblSort.key === key;
+  var arrow = on ? '<span class="sort-arrow">' + (tblSort.dir === 1 ? '▲' : '▼') + '</span>' : '';
+  return '<th class="th-sort' + (on ? ' active' : '') + '"' + (width ? ' style="' + width + '"' : '') + ' onclick="toggleSort(\\'' + key + '\\')">' + label + arrow + '</th>';
+}
+
 function renderTable() {
   var tb = document.getElementById('issue-table');
   if (!tb) return;
-  var head = '<thead><tr><th style="width:44px">#</th><th>' + T.colDescription + '</th><th style="width:86px">' + T.colSeverity + '</th><th style="width:92px">' + T.colCategory + '</th><th style="width:86px">' + T.colSource + '</th><th style="width:96px">' + T.colTarget + '</th><th style="width:122px">' + T.colResponse + '</th></tr></thead>';
-  var rows = DATA.issues.map(function (i) {
+  var head = '<thead><tr>' + thSort('no', '#', 'width:44px') + '<th>' + T.colDescription + '</th>' + thSort('sev', T.colSeverity, 'width:86px') + '<th style="width:92px">' + T.colCategory + '</th><th style="width:86px">' + T.colSource + '</th><th style="width:96px">' + T.colTarget + '</th>' + thSort('resp', T.colResponse, 'width:122px') + '</tr></thead>';
+  var shown = DATA.issues.filter(function (i) { return curFilter === 'all' || stateOfIssue(i) === curFilter; });
+  // 排序：序号按数值；严重度按 major→minor→suggestion（升序=严重优先）；回应结果按 已修复→无法修复→未回应（升序=已处理优先），同级稳定按序号
+  if (tblSort.key === 'no') {
+    shown = shown.slice().sort(function (a, b) { return (a.no - b.no) * tblSort.dir; });
+  } else if (tblSort.key === 'sev') {
+    var sevOrder = { major: 0, minor: 1, suggestion: 2 };
+    shown = shown.slice().sort(function (a, b) {
+      var d = ((sevOrder[a.severity] !== undefined ? sevOrder[a.severity] : 3) - (sevOrder[b.severity] !== undefined ? sevOrder[b.severity] : 3)) * tblSort.dir;
+      return d !== 0 ? d : a.no - b.no;
+    });
+  } else if (tblSort.key === 'resp') {
+    var respOrder = function (i) {
+      var r = responses[i.id];
+      if (!r) return 2;
+      return r.state === 'fixed' ? 0 : 1;
+    };
+    shown = shown.slice().sort(function (a, b) {
+      var d = (respOrder(a) - respOrder(b)) * tblSort.dir;
+      return d !== 0 ? d : a.no - b.no;
+    });
+  }
+  var rows = shown.map(function (i) {
     var r = responses[i.id];
     var st = !r
       ? '<span class="tag st-wait">' + T.tagUnresponded + '</span>'
@@ -963,6 +1334,8 @@ function renderTable() {
         : '<span class="tag sev-major">' + T.tagBlocked + '</span>';
     return '<tr data-id="' + esc(i.id) + '"><td>' + i.no + '</td><td>' + esc(stripSkillTagsOf(i.description || '')) + '</td><td><span class="tag sev-' + i.severity + '">' + esc(i.severityLabel) + '</span></td><td style="white-space:nowrap">' + esc(i.categoryLabel) + '</td><td style="white-space:nowrap">' + esc(i.sourceLabel) + '</td><td style="white-space:nowrap">' + esc(i.targetLabel) + '</td><td>' + st + '</td></tr>';
   }).join('');
+  // 当前筛选下无问题时给占位提示（避免空表体显得像渲染故障）
+  if (!shown.length) rows = '<tr><td colspan="7" class="filter-empty">' + T.filterEmpty + '</td></tr>';
   tb.innerHTML = head + '<tbody>' + rows + '</tbody>';
   var trs = tb.querySelectorAll('tr[data-id]');
   for (var k = 0; k < trs.length; k++) {
@@ -997,24 +1370,20 @@ function extraInfo(i) {
     if (i.sampleB) sw += '<span class="dp-swatch"><span class="dp-dot" style="background:' + esc(i.sampleB) + '"></span>' + esc(i.sampleB.toUpperCase()) + '</span>';
     rows += '<div class="dp-row"><span class="dp-key">' + T.detailColor + '</span><span class="dp-val">' + sw + '</span></div>';
   }
-  if (i.shape === 'rect' && i.width) {
-    var img = document.getElementById('img-' + canvasKey(i));
-    if (img && img.naturalWidth) {
-      rows += '<div class="dp-row"><span class="dp-key">' + T.detailSize + '</span><span class="dp-val">' + Math.round(img.naturalWidth * Math.abs(i.width)) + 'px</span></div>';
-    }
-  }
   var tags = skillTagsOf(i.description || '');
   if (tags.length) {
     var chips = '';
     for (var k = 0; k < tags.length; k++) chips += '<span class="dp-chip">' + esc(tags[k]) + '</span>';
     rows += '<div class="dp-row"><span class="dp-key">' + T.detailSkill + '</span><span class="dp-val">' + chips + '</span></div>';
   }
-  // 截图附件：缩略图网格，点击查看大图（dataUrl 为压缩内嵌图，直接复用 src 避免双份 base64）
+  // 截图附件：缩略图网格，点击查看大图（dataUrl 为压缩内嵌图，直接复用 src 避免双份 base64）；
+  // 同时把原图列表同步到全局 attList，供大图浮层左右翻页
   var atts = i.attachments || [];
   if (atts.length) {
+    attList = atts.map(function (a) { return a.dataUrl; });
     var grid = '';
     for (var ai = 0; ai < atts.length; ai++) {
-      grid += '<img class="dp-att" src="' + atts[ai].dataUrl + '" alt="' + esc(atts[ai].fileName) + '" title="' + esc(atts[ai].fileName) + '" onclick="openAttach(this)">';
+      grid += '<img class="dp-att" src="' + atts[ai].dataUrl + '" alt="' + esc(atts[ai].fileName) + '" title="' + esc(atts[ai].fileName) + '" onclick="openAttach(this,' + ai + ')">';
     }
     rows += '<div class="dp-row"><span class="dp-key">' + T.detailAttachments + '</span><span class="dp-val"><span class="dp-att-grid">' + grid + '</span></span></div>';
   }
@@ -1026,35 +1395,41 @@ function renderDetail() {
   if (!i) { panel.innerHTML = ''; return; }
   var r = responses[i.id];
   var cc = mkColor(i);
-  var noStyle = cc ? ' style="background:' + esc(cc) + '"' : '';
+  // 详情标题用完整标注类型名（吸色叫「颜色标注」、框选叫「框线标注」），与列表简称区分
+  var SHAPE_DETAIL_LABELS = { point: '点位标注', arrow: '箭头标注', rect: '框线标注', region: '分析区域', text: '文字标注', measure: '测量标注', picker: '颜色标注' };
+  // 序号徽章跟随标注色时，文字色按背景亮度自动切深/浅，浅色标注（如白色）不再白底白字融合
+  var noStyle = cc ? ' style="background:' + esc(cc) + ';color:' + numInk(cc) + '"' : '';
   var html = '<div class="dp-head">' +
     '<span class="dp-no sev-' + i.severity + stateClass(i) + '"' + noStyle + '>' + i.no + '</span>' +
-    '<div class="dp-head-main"><h3>' + esc(stripSkillTagsOf(i.description || '')) + '</h3>' +
-    '<div class="dp-sub">' + T.detailIssueNo.replace('{no}', i.no) + ' · ' + esc(i.targetLabel) + (i.shapeLabel ? ' · ' + esc(i.shapeLabel) : '') + '</div></div>' +
+    '<div class="dp-head-main"><h3>' + esc(SHAPE_DETAIL_LABELS[i.shape] || i.shapeLabel || '') + '</h3>' +
+    '<div class="dp-sub">' + esc(i.targetLabel) + '</div></div>' +
     '<button class="dp-close" onclick="closeDetail()">×</button></div>' +
-    '<div class="dp-card"><div class="dp-card-label">' + T.detailInfoTitle + '</div><div class="dp-meta">' +
-    '<span class="tag sev-' + i.severity + '">' + esc(i.severityLabel) + '</span>' +
-    '<span class="tag plain">' + esc(i.categoryLabel) + '</span>' +
-    '<span class="tag plain">' + esc(i.sourceLabel) + '</span>' +
-    '<span class="tag plain">' + esc(i.targetLabel) + '</span>' +
-    '<span class="tag ' + (i.status === 'fixed' ? 'st-fixed' : 'st-pending') + '">' + esc(i.statusLabel) + '</span>' +
-    '</div>' + extraInfo(i) + '</div>' +
+    '<div class="dp-card"><div class="dp-card-label">' + T.detailInfoTitle + '</div>' +
+    (i.description
+      ? '<div class="dp-row"><span class="dp-key">' + T.detailContent + '</span><span class="dp-val dp-strong">' + esc(stripSkillTagsOf(i.description)) + '</span></div>'
+      : '') +
+    '<div class="dp-row"><span class="dp-key">' + T.detailSeverity + '</span><span class="dp-val"><span class="tag sev-' + i.severity + '">' + esc(i.severityLabel) + '</span></span></div>' +
+    '<div class="dp-row"><span class="dp-key">' + T.detailCategory + '</span><span class="dp-val">' + esc(i.categoryLabel) + '</span></div>' +
+    '<div class="dp-row"><span class="dp-key">' + T.detailSource + '</span><span class="dp-val">' + esc(i.sourceLabel) + '</span></div>' +
+    extraInfo(i) + '</div>' +
     '<div class="dp-card"><div class="dp-card-label">' + T.detailRespondTitle + '</div>';
   if (!r) {
-    html += '<p class="dp-q">' + T.detailQuestion + '</p>' +
+    // 处理状态统一收进回应操作卡片：未回应时顶部展示待修复状态行
+    html += '<div class="dp-state pending">' + esc(i.statusLabel) + '</div>' +
+      '<p class="dp-q">' + T.detailQuestion + '</p>' +
       '<div class="dp-actions">' +
-      '<button class="btn btn-primary" onclick="respond(\\'fixed\\')">' + T.tagFixed + '</button>' +
+      '<button class="btn btn-ghost-primary" onclick="respond(\\'fixed\\')">' + T.tagFixed + '</button>' +
       '<button class="btn btn-ghost-danger" onclick="toggleBlock(true)">' + T.tagBlocked + '</button></div>' +
       '<div id="block-form" class="block-form hidden">' +
       '<textarea id="block-reason" placeholder="' + T.blockPlaceholder + '"></textarea>' +
       '<button class="btn btn-primary" onclick="submitBlock()">' + T.submit + '</button></div>';
   } else if (editing) {
-    // 修改回应：顶部保留当前回应状态，下方并列三个选项（未回应 / 已修复 / 无法修复）
+    // 修改回应：顶部保留当前回应状态，下方并列三个选项（未修复 / 已修复 / 无法修复）
     html += '<div class="dp-state ' + (r.state === 'fixed' ? 'done' : 'blocked') + '">' + (r.state === 'fixed' ? T.tagFixed : T.tagBlocked) +
       '<span class="dp-time">' + fmtTime(r.at) + '</span></div>' +
       '<div class="dp-actions">' +
-      '<button class="btn btn-ghost" onclick="clearResponse()">' + T.tagUnresponded + '</button>' +
-      '<button class="btn btn-primary" onclick="respond(\\'fixed\\')">' + T.tagFixed + '</button>' +
+      '<button class="btn btn-ghost" onclick="clearResponse()">' + T.tagUnfixed + '</button>' +
+      '<button class="btn btn-ghost-primary" onclick="respond(\\'fixed\\')">' + T.tagFixed + '</button>' +
       '<button class="btn btn-ghost-danger" onclick="toggleBlock(true)">' + T.tagBlocked + '</button></div>' +
       '<div id="block-form" class="block-form hidden">' +
       '<textarea id="block-reason" placeholder="' + T.blockPlaceholder + '"></textarea>' +
@@ -1084,18 +1459,34 @@ function closeDetail() {
   document.getElementById('detail-mask').classList.remove('show');
   document.getElementById('detail-panel').classList.remove('show');
 }
-// 截图附件大图浮层：缩略图点击放大 / 点击任意处关闭 / 滚轮缩放（0.2~8 倍）
+// 截图附件大图浮层：缩略图点击放大 / 点击任意处关闭 / 滚轮缩放（0.2~8 倍）/ 多图 ←→ 翻页
 var attScale = 1;
+var attList = [];
+var attIdx = 0;
 function applyAttScale() {
   var img = document.getElementById('att-view-img');
   if (img) img.style.transform = 'scale(' + attScale + ')';
 }
-function openAttach(img) {
-  attScale = 1;
+function showAtt() {
   var el = document.getElementById('att-view-img');
-  el.src = img.src;
+  el.src = attList[attIdx] || '';
   el.style.transform = 'none';
-  document.getElementById('att-view').classList.add('show');
+  var view = document.getElementById('att-view');
+  view.classList.add('show');
+  view.classList.toggle('has-multi', attList.length > 1);
+  var c = document.getElementById('att-count');
+  if (c) c.textContent = attList.length > 1 ? (attIdx + 1) + '/' + attList.length : '';
+}
+function openAttach(img, idx) {
+  attScale = 1;
+  attIdx = typeof idx === 'number' ? idx : 0;
+  showAtt();
+}
+function stepAttach(dir) {
+  if (attList.length < 2) return;
+  attIdx = (attIdx + dir + attList.length) % attList.length;
+  attScale = 1;
+  showAtt();
 }
 function closeAttach() {
   attScale = 1;
@@ -1113,6 +1504,12 @@ if (attViewEl) {
     applyAttScale();
   }, { passive: false });
 }
+// 大图浮层内 ←/→ 键翻页（仅浮层打开时生效）
+document.addEventListener('keydown', function (ev) {
+  if (!attViewEl || !attViewEl.classList.contains('show')) return;
+  if (ev.key === 'ArrowLeft') stepAttach(-1);
+  else if (ev.key === 'ArrowRight') stepAttach(1);
+});
 function respond(state) {
   if (!currentId) return;
   responses[currentId] = { state: state, reason: '', at: Date.now() };
@@ -1139,7 +1536,7 @@ function clearResponse() {
   save(); renderAll(); closeDetail();
 }
 function editResponse() {
-  // 进入「修改回应」态：弹窗内并列展示 未回应 / 已修复 / 无法修复 三个选项
+  // 进入「修改回应」态：弹窗内并列展示 未修复 / 已修复 / 无法修复 三个选项
   editing = true;
   renderDetail();
 }
@@ -1249,18 +1646,75 @@ renderAll();
   const escapeHtml = (s: string): string =>
     s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 
-  /** 实际执行导出 */
-  const doExport = async () => {
+  /** 实际执行导出（dest 不传时用当前默认目标 exportDest） */
+  const doExport = async (dest?: 'local' | 'server') => {
     setExporting(true)
     setResultMsg(null)
     try {
-      const html = await generateReportHTML()
       const now = new Date()
-      const name = `走查报告_${page?.pageName ?? '页面'}_${now.toISOString().slice(0, 10)}_${now.toTimeString().slice(0, 8)}.html`
+      const stamp = `${now.toISOString().slice(0, 10)}_${now.toTimeString().slice(0, 8)}`
+      // 导出范围 = 全部组：逐组生成完整交互报告后合并为分组分页外壳；当前组走原有单组逻辑
+      let html: string
+      let name: string
+      let exportTotal: number
+      if (exportScope === 'all' && groupList.length > 1) {
+        const groups: { name: string; html: string }[] = []
+        exportTotal = 0
+        for (const g of groupList) {
+          const gIssues = (issues ?? []).filter((i) => (i.groupId ?? groupList[0]?.id) === g.id)
+          exportTotal += filterReportable(
+            [...gIssues].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)),
+            includeOptional
+          ).length
+          groups.push({ name: g.name, html: await generateReportHTML(undefined, { group: g, issues: gIssues }) })
+        }
+        html = buildMergedReportHtml({
+          lang: i18n.language,
+          labels: {
+            title: t('merged.title'),
+            projectLabel: t('labelProject'),
+            generatedAtLabel: t('labelGeneratedAt'),
+            groupCountText: t('merged.groupCount', { n: groups.length })
+          },
+          projectName: project?.name ?? '',
+          groups
+        })
+        name = `走查报告_${project?.name ?? '项目'}_${t('merged.fileAllGroups')}_${stamp}.html`
+      } else {
+        html = await generateReportHTML()
+        name = `走查报告_${page?.pageName ?? '页面'}_${stamp}.html`
+        exportTotal = filterReportable(groupIssues, includeOptional).length
+      }
+      // 上传到报告服务器：HTML 打包 zip（主进程处理），不落本地文件，历史记录保存回访链接
+      if ((dest ?? exportDest) === 'server') {
+        const res = await window.electronAPI.reportServerUpload({ html, fileName: name })
+        if (res && res.ok) {
+          await db.reportRecords
+            .add({
+              id: genId(),
+              pageId: pageId!,
+              projectId: projectId!,
+              type: 'server',
+              name,
+              url: res.url,
+              total: exportTotal,
+              createdAt: Date.now()
+            })
+            .catch(() => undefined)
+          setResultMsg({
+            type: 'ok',
+            text: res.url
+              ? t('msg.uploadedToServerLink', { url: res.url })
+              : t('msg.uploadedToServer', { name: name.replace(/\.html$/i, '.zip') })
+          })
+        } else {
+          setResultMsg({ type: 'error', text: t('msg.uploadFailed', { msg: res?.message || t('msg.unknownError') }) })
+        }
+        return
+      }
       const res = await window.electronAPI.exportReport(html, name)
       if (res && res.ok && res.path) {
         // 写入导出历史（失败不阻塞导出本身）
-        const exportTotal = filterReportable(issues ?? [], includeOptional).length
         await db.reportRecords
           .add({
             id: genId(),
@@ -1370,17 +1824,47 @@ renderAll();
     return 'data:text/html;base64,' + btoa(bin)
   }
 
+  /** 组附件版 HTML：读取该组图片压缩后重新生成报告，控制禅道附件 / 合并报告体积（支持传入任意对比组） */
+  const buildAttachHtmlForGroup = async (g: CompareGroup): Promise<string> => {
+    const [designImg, shotImg, walkDesignImg, walkShotImg] = await Promise.all([
+      g.designImagePath ? window.electronAPI.readImage(g.designImagePath) : null,
+      g.screenshotPath ? window.electronAPI.readImage(g.screenshotPath) : null,
+      page?.walkDesignPath ? window.electronAPI.readImage(page.walkDesignPath) : null,
+      page?.walkShotPath ? window.electronAPI.readImage(page.walkShotPath) : null
+    ])
+    const rawImages: { name: string; dataUrl: string }[] = []
+    if (designImg) rawImages.push({ name: t('design'), dataUrl: designImg })
+    if (shotImg) rawImages.push({ name: t('devScreenshot'), dataUrl: shotImg })
+    if (walkDesignImg) rawImages.push({ name: t('walkDesign'), dataUrl: walkDesignImg })
+    if (walkShotImg) rawImages.push({ name: t('walkDevScreenshot'), dataUrl: walkShotImg })
+    const images = await Promise.all(
+      rawImages.map(async (img) => ({ name: img.name, dataUrl: await toUploadImage(img.dataUrl) }))
+    )
+    const compressed = (name: string, raw: string | null) =>
+      images.find((i) => i.name === name)?.dataUrl ?? (raw ? '' : null)
+    const gIssues = (issues ?? []).filter((i) => (i.groupId ?? groupList[0]?.id) === g.id)
+    return generateReportHTML(
+      {
+        design: compressed(t('design'), designImg),
+        shot: compressed(t('devScreenshot'), shotImg),
+        walkDesign: compressed(t('walkDesign'), walkDesignImg),
+        walkShot: compressed(t('walkDevScreenshot'), walkShotImg)
+      },
+      { group: g, issues: gIssues }
+    )
+  }
+
   /** 组装文档导出 payload（飞书 / 腾讯共用，内容口径与 HTML 报告一致：排除未审核候选） */
   const buildDocPayload = async () => {
     if (!page) throw new Error(t('msg.pageDataNotLoaded'))
-    // 与 HTML 报告口径一致：手动标注图与自动走查采集图分别压缩
+    // 与 HTML 报告口径一致（当前组）：组内上传图与页面级走查采集图分别压缩
     const [designImg, shotImg, walkDesignImg, walkShotImg] = await Promise.all([
-      page.designImagePath ? window.electronAPI.readImage(page.designImagePath) : null,
-      page.screenshotPath ? window.electronAPI.readImage(page.screenshotPath) : null,
+      activeGroup?.designImagePath ? window.electronAPI.readImage(activeGroup.designImagePath) : null,
+      activeGroup?.screenshotPath ? window.electronAPI.readImage(activeGroup.screenshotPath) : null,
       page.walkDesignPath ? window.electronAPI.readImage(page.walkDesignPath) : null,
       page.walkShotPath ? window.electronAPI.readImage(page.walkShotPath) : null
     ])
-    const sorted = [...(issues ?? [])].sort(
+    const sorted = [...groupIssues].sort(
       (a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)
     )
     const reportable = filterReportable(sorted, includeOptional)
@@ -1402,14 +1886,7 @@ renderAll();
       rawImages.map(async (img) => ({ name: img.name, dataUrl: await toUploadImage(img.dataUrl) }))
     )
     // 附件版 HTML 用压缩图重新生成，避免内嵌原图导致附件超过上传上限
-    const compressed = (name: string, raw: string | null) =>
-      images.find((i) => i.name === name)?.dataUrl ?? (raw ? '' : null)
-    const attachHtml = await generateReportHTML({
-      design: compressed(t('design'), designImg),
-      shot: compressed(t('devScreenshot'), shotImg),
-      walkDesign: compressed(t('walkDesign'), walkDesignImg),
-      walkShot: compressed(t('walkDevScreenshot'), walkShotImg)
-    })
+    const attachHtml = await buildAttachHtmlForGroup(activeGroup!)
     const payload = {
       title: t('exportedHtml.title', { name: page.pageName }),
       metaLines: [
@@ -1427,18 +1904,7 @@ renderAll();
         title: i.description,
         severityLabel: SEVERITY_LABELS[i.severity],
         categoryLabel: CATEGORY_LABELS[i.category],
-        sourceLabel:
-          i.source === 'structured'
-            ? t('sourceStructured')
-            : i.source === 'visual'
-              ? t('sourceVisual')
-              : i.source === 'spec'
-                ? t('sourceSpec')
-                : i.source === 'element'
-                  ? t('sourceElement')
-                  : i.source === 'a11y'
-                    ? t('sourceA11y')
-                    : t('sourceManual'),
+        sourceLabel: sourceLabelOf(i),
         targetLabel: i.targetImage === 'design' ? t('design') : t('devScreenshot'),
         statusLabel: ISSUE_STATUS_LABELS[i.status],
         suggestion: i.aiSuggestion
@@ -1537,22 +2003,266 @@ renderAll();
     }
   }
 
+  /** 展开禅道面板时拉取产品 / 指派人 / 执行选项（失败用结果条提示，不阻塞面板） */
+  const loadZentaoOptions = async () => {
+    setZtOptionsLoading(true)
+    try {
+      const res = await window.electronAPI.zentaoGetOptions()
+      if (!res.ok) {
+        setResultMsg({ type: 'error', text: t('msg.zentaoOptionsFailed', { msg: res.message }) })
+        return
+      }
+      setZtProducts(res.products ?? [])
+      setZtUsers(res.users ?? [])
+      setZtExecutions(res.executions ?? [])
+    } finally {
+      setZtOptionsLoading(false)
+    }
+  }
+
+  /** 推送禅道按钮：面板已展开则收起；存在未审核 AI 候选时先走确认弹窗 */
+  const handlePushZentao = () => {
+    if (showZentaoPanel) {
+      setShowZentaoPanel(false)
+      return
+    }
+    if (unreviewed > 0) {
+      setPendingAction('zentao')
+      setShowUnreviewed(true)
+      return
+    }
+    setShowZentaoPanel(true)
+    if (!ztProducts.length) void loadZentaoOptions()
+  }
+
+  /** 推送禅道：1 报告 = 1 Bug 挂产品下（重复推送每次新建）；附件 = 自包含 HTML 报告 + 问题截图（严重度优先，上限 10 张） */
+  const doZentao = async () => {
+    if (!page) return
+    if (!ztProductId) {
+      setResultMsg({ type: 'warn', text: t('msg.zentaoProductRequired') })
+      return
+    }
+    if (!ztAssignee) {
+      setResultMsg({ type: 'warn', text: t('msg.zentaoAssigneeRequired') })
+      return
+    }
+    setZentaoLoading(true)
+    setResultMsg(null)
+    try {
+      // 推送范围 = 全部组：逐组收集可收录问题合并为一份 Bug（跨组取最严重档、明细表加所属组列、附件为合并报告）；当前组走原有逻辑
+      const scopeAll = ztScope === 'all' && groupList.length > 1
+      const groupCtx = scopeAll
+        ? groupList.map((g) => ({
+            group: g,
+            issues: filterReportable(
+              (issues ?? [])
+                .filter((i) => (i.groupId ?? groupList[0]?.id) === g.id)
+                .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)),
+              includeOptional
+            )
+          }))
+        : []
+      const { payload, reportable } = await buildDocPayload()
+      const allIssues = scopeAll ? groupCtx.flatMap((g) => g.issues) : reportable
+      const severity = calcZentaoSeverity(allIssues)
+      const major = allIssues.filter((i) => i.severity === 'major').length
+      const minor = allIssues.filter((i) => i.severity === 'minor').length
+      const suggestion = allIssues.filter((i) => i.severity === 'suggestion').length
+      const optional = allIssues.filter((i) => i.level === 'optional').length
+      // steps 纯文本降级版（API 创建用）；stepsHtml 富文本版（网页编辑会话写入：逐行 <p> 保证换行 + 问题明细清单表格）
+      const steps = scopeAll
+        ? [
+            t('zentao.stepsBodyAll', {
+              project: project?.name ?? '',
+              date: new Date().toLocaleDateString(),
+              groups: groupCtx.length,
+              total: allIssues.length,
+              major,
+              minor,
+              suggestion,
+              optional
+            }),
+            ...groupCtx.map((g, gi) => {
+              const gm = g.issues.filter((i) => i.severity === 'major').length
+              const gn = g.issues.filter((i) => i.severity === 'minor').length
+              const gs = g.issues.filter((i) => i.severity === 'suggestion').length
+              const go = g.issues.filter((i) => i.level === 'optional').length
+              return t('zentao.stepsBodyGroup', {
+                no: gi + 1,
+                name: g.group.name,
+                total: g.issues.length,
+                major: gm,
+                minor: gn,
+                suggestion: gs,
+                optional: go
+              })
+            })
+          ].join('\n')
+        : t('zentao.stepsBody', {
+            page: page.pageName,
+            date: new Date().toLocaleDateString(),
+            total: reportable.length,
+            major,
+            minor,
+            suggestion,
+            optional
+          })
+      const esc = (s: string): string =>
+        s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+      const cell = 'border:1px solid #d8dce6;padding:5px 10px;font-size:13px;'
+      // 编号/严重度/分类/来源列（表头与单元格）不换行，仅问题描述列可换行
+      const cellNowrap = `${cell}white-space:nowrap;`
+      const stepsHtml = [
+        ...steps.split('\n').map((line) => `<p>${esc(line)}</p>`),
+        `<p><strong>${esc(t('zentao.issueTableTitle'))}</strong></p>`,
+        `<table style="border-collapse:collapse;width:100%"><thead><tr>` +
+          `<th style="${cellNowrap}background:#f5f7fa;text-align:left">${esc(t('zentao.colNo'))}</th>` +
+          `<th style="${cellNowrap}background:#f5f7fa;text-align:left">${esc(t('exportedHtml.colSeverity'))}</th>` +
+          `<th style="${cell}background:#f5f7fa;text-align:left">${esc(t('exportedHtml.colDescription'))}</th>` +
+          `<th style="${cellNowrap}background:#f5f7fa;text-align:left">${esc(t('exportedHtml.colCategory'))}</th>` +
+          `<th style="${cellNowrap}background:#f5f7fa;text-align:left">${esc(t('exportedHtml.colSource'))}</th>` +
+          (scopeAll
+            ? `<th style="${cellNowrap}background:#f5f7fa;text-align:left">${esc(t('zentao.colGroup'))}</th>`
+            : '') +
+          `</tr></thead><tbody>` +
+          (scopeAll
+            ? groupCtx
+                .flatMap((g) => g.issues.map((i) => ({ i, group: g.group.name })))
+                .map(
+                  (r, idx) =>
+                    `<tr><td style="${cellNowrap}">${idx + 1}</td><td style="${cellNowrap}">${esc(SEVERITY_LABELS[r.i.severity])}</td><td style="${cell}">${esc(r.i.description)}</td><td style="${cellNowrap}">${esc(CATEGORY_LABELS[r.i.category])}</td><td style="${cellNowrap}">${esc(sourceLabelOf(r.i))}</td><td style="${cellNowrap}">${esc(r.group)}</td></tr>`
+                )
+                .join('')
+            : [...payload.issues]
+                .sort((a, b) => a.no - b.no)
+                .map(
+                  (i) =>
+                    `<tr><td style="${cellNowrap}">${i.no}</td><td style="${cellNowrap}">${esc(i.severityLabel)}</td><td style="${cell}">${esc(i.title)}</td><td style="${cellNowrap}">${esc(i.categoryLabel)}</td><td style="${cellNowrap}">${esc(i.sourceLabel)}</td></tr>`
+                )
+                .join('')) +
+          `</tbody></table>`
+      ].join('')
+      // 问题截图：严重度优先（major > minor > suggestion，同级按录入顺序），上限 10 张，压缩口径与报告附件一致
+      const SEV_RANK: Record<Issue['severity'], number> = { major: 3, minor: 2, suggestion: 1 }
+      const bySev = [...allIssues].sort((a, b) => (SEV_RANK[b.severity] ?? 0) - (SEV_RANK[a.severity] ?? 0))
+      const shots: { name: string; dataUrl: string }[] = []
+      for (const it of bySev) {
+        for (const a of it.attachments ?? []) {
+          if (shots.length >= 10) break
+          const raw = await window.electronAPI.readImage(a.relPath)
+          if (!raw) continue
+          const compressed = await toReportAttachImage(raw)
+          shots.push({ name: `issue-${shots.length + 1}-${a.fileName}`, dataUrl: compressed })
+        }
+        if (shots.length >= 10) break
+      }
+      // 附件报告：全部组时逐组生成压缩版报告并合并（分组分页外壳），当前组沿用单组附件
+      let bugTitle = payload.title
+      let attachName = payload.htmlReport.name
+      let attachDataUrl = payload.htmlReport.dataUrl
+      if (scopeAll) {
+        bugTitle = t('exportedHtml.titleAll', { name: project?.name ?? '' })
+        attachName = `${bugTitle}.html`
+        const groupsHtml: { name: string; html: string }[] = []
+        for (const g of groupCtx) {
+          groupsHtml.push({ name: g.group.name, html: await buildAttachHtmlForGroup(g.group) })
+        }
+        attachDataUrl = htmlToDataUrl(
+          buildMergedReportHtml({
+            lang: i18n.language,
+            labels: {
+              title: t('merged.title'),
+              projectLabel: t('labelProject'),
+              generatedAtLabel: t('labelGeneratedAt'),
+              groupCountText: t('merged.groupCount', { n: groupsHtml.length })
+            },
+            projectName: project?.name ?? '',
+            groups: groupsHtml
+          })
+        )
+      }
+      const res = await window.electronAPI.zentaoPushBug({
+        productId: ztProductId,
+        title: bugTitle,
+        severity,
+        pri: severity,
+        type: 'standard',
+        module: ztModule || '0',
+        openedBuild: 'trunk',
+        execution: ztExecution || undefined,
+        story: ztStory || '0',
+        assignee: ztAssignee,
+        steps,
+        stepsHtml,
+        reportLinkLabel: t('zentao.reportLink'),
+        files: [{ name: attachName, dataUrl: attachDataUrl }, ...shots]
+      })
+      if (!res.ok) {
+        setResultMsg({ type: 'error', text: t('msg.createFailed', { name: t('type.zentao'), msg: res.message }) })
+        return
+      }
+      // 记住上次推送选择（产品 / 指派人），下次自动回显；保留凭据字段
+      const cfg = await window.electronAPI.getConfig()
+      const zt = (cfg.zentao ?? {}) as Record<string, string | undefined>
+      await window.electronAPI.setConfig('zentao', { ...zt, lastProductId: ztProductId, lastAssignee: ztAssignee })
+      // 写入导出历史（失败不阻塞主流程），点击可打开 Bug 详情页
+      await db.reportRecords
+        .add({
+          id: genId(),
+          pageId: page.id,
+          projectId: projectId!,
+          type: 'zentao',
+          name: bugTitle,
+          url: res.url,
+          serverUrl: res.serverUrl,
+          total: allIssues.length,
+          createdAt: Date.now()
+        })
+        .catch(() => undefined)
+      // message 形如 "ok" 或 "ok|附注"（附注 = 富文本重现步骤 / 部分附件写入失败的降级说明）
+      const note = res.message.startsWith('ok|') ? res.message.slice(3) : ''
+      setResultMsg({
+        type: 'ok',
+        text: note
+          ? t('msg.zentaoPushedWithNote', { id: res.id ?? '', note })
+          : t('msg.zentaoPushed', { id: res.id ?? '' })
+      })
+      setShowZentaoPanel(false)
+    } catch (err) {
+      setResultMsg({
+        type: 'error',
+        text: t('msg.createFailed', { name: t('type.zentao'), msg: err instanceof Error ? err.message : String(err) })
+      })
+    } finally {
+      setZentaoLoading(false)
+    }
+  }
+
   /** 未审核 AI 候选数量 */
   const unreviewed = issues?.filter((i) => i.isAISuggested && !i.aiConfirmed).length ?? 0
 
-  const handleExport = async () => {
+  const handleExport = async (dest?: 'local' | 'server') => {
     if (unreviewed > 0) {
       setPendingAction('export')
       setShowUnreviewed(true)
       return
     }
-    await doExport()
+    await doExport(dest)
+  }
+
+  /** 一体式下拉选择导出目标：记忆选择并立即按所选目标导出 */
+  const chooseDest = async (d: 'local' | 'server') => {
+    setDestMenuOpen(false)
+    setExportDest(d)
+    void window.electronAPI.setConfig('reportExportDest', d)
+    await handleExport(d)
   }
 
   /** 生成文档：按所选目标分流（飞书 / 腾讯写入完整内容；金山创建在线文档后自动打开） */
   const handleCreateDoc = async () => {
-    const target = docTargets.find((d) => d.key === docTarget)!
-    if (docTarget === 'feishu') {
+    const target = activeTarget
+    if (!target) return
+    if (target.key === 'feishu') {
       if (!feishuReady) {
         setResultMsg({ type: 'warn', text: t('msg.feishuConfigNeeded') })
         return
@@ -1566,7 +2276,7 @@ renderAll();
       return
     }
     // 腾讯：报告内容生成 docx 后导入，内容与飞书文档一致，同样拦截未审核候选
-    if (docTarget === 'tencent') {
+    if (target.key === 'tencent') {
       if (unreviewed > 0) {
         setPendingAction('tencent')
         setShowUnreviewed(true)
@@ -1593,7 +2303,7 @@ renderAll();
           id: genId(),
           pageId: page.id,
           projectId: projectId!,
-          type: docTarget,
+          type: target.key,
           name: title,
           url: res.url,
           total: reportable,
@@ -1627,7 +2337,10 @@ renderAll();
         .where('pageId')
         .equals(pageId!)
         .filter((r) => !r.deletedAt)
-        .sortBy('createdAt:desc'),
+        // Dexie 的 sortBy 不解析 ':desc' 后缀（会按字面量属性查找导致排序静默失效），
+        // 用 reverse() 翻转游标方向后再按 createdAt 升序排，得到真正的倒序（最新在最上面）
+        .reverse()
+        .sortBy('createdAt'),
     [pageId]
   )
   /** 当前项目 / 页面名称（用于显示） */
@@ -1636,15 +2349,92 @@ renderAll();
 
   const typeLabel: Record<string, string> = {
     html: t('type.html'),
+    server: t('type.server'),
     feishu: t('type.feishu'),
     tencent: t('type.tencent'),
     kingsoft: t('type.kingsoft'),
-    dev: t('type.dev')
+    // 禅道记录单独显示「禅道 Bug」；研发修改报告归入「在线报告」大类展示（删除、文案等内部逻辑仍按原 type 区分）
+    zentao: t('type.zentao'),
+    dev: t('type.server')
   }
 
-  /** 删除报告历史记录：软删进回收站（保留期内可从回收站还原；HTML 文件保留在磁盘，
-   *  彻底删除/过期清理时才移入废纸篓） */
+  /** 类型标签配色：本地=灰、在线=绿、禅道=红、飞书=蓝、腾讯=青、金山=橙（见 global.css .badge-*） */
+  const typeBadgeClass: Record<string, string> = {
+    html: 'badge-local',
+    server: 'badge-online',
+    zentao: 'badge-zentao',
+    dev: 'badge-online',
+    feishu: 'badge-feishu',
+    tencent: 'badge-tencent',
+    kingsoft: 'badge-kingsoft'
+  }
+
+  /** 删除报告历史记录：禅道记录 = 同步删除禅道服务器上的 Bug 并物理删除本地记录（不进回收站）；
+   *  其余类型软删进回收站（保留期内可还原；HTML 文件保留在磁盘，彻底删除/过期清理时才移入废纸篓） */
   const handleDeleteReport = async (record: ReportRecord) => {
+    if (record.type === 'zentao') {
+      // 从 url 提取 Bug ID（pushBug 返回 bug-view-{id}.html；老记录解析不出时仅删本地记录）
+      const bugId = record.url?.match(/bug-view-(\d+)\.html/)?.[1]
+      if (!bugId) {
+        if (!(await confirmDialog({ message: t('page.confirmDeleteRecord'), tone: 'danger' }))) return
+        await db.reportRecords.delete(record.id)
+        return
+      }
+      if (
+        !(await confirmDialog({
+          message: record.serverUrl ? t('page.confirmDeleteZentaoServerRecord', { id: bugId }) : t('page.confirmDeleteZentaoRecord', { id: bugId }),
+          tone: 'danger'
+        }))
+      ) {
+        return
+      }
+      // 推送时上传过报告服务器：先删服务器上的在线报告（失败仅提示，不阻塞禅道侧删除，保证可重试）
+      if (record.serverUrl) {
+        const srv = await window.electronAPI.reportServerDelete(record.serverUrl)
+        if (!srv.ok) {
+          setResultMsg({ type: 'error', text: t('msg.serverDeleteFailed', { msg: srv.message }) })
+        }
+      }
+      // 先删禅道侧（失败则中止，本地记录保留，保证可重试）；成功后物理删除本地记录（不进回收站）
+      const res = await window.electronAPI.zentaoDeleteBug(bugId)
+      if (!res.ok) {
+        setResultMsg({ type: 'error', text: t('msg.zentaoDeleteFailed', { msg: res.message }) })
+        return
+      }
+      await db.reportRecords.delete(record.id)
+      return
+    }
+    if (record.type === 'server') {
+      // 服务器报告：同步删除服务器上的文件；删除失败仅提示（本地记录仍删除，避免记录残留无法清理）
+      if (!(await confirmDialog({ message: t('page.confirmDeleteServerRecord'), tone: 'danger' }))) return
+      if (record.url) {
+        const res = await window.electronAPI.reportServerDelete(record.url)
+        if (!res.ok) {
+          setResultMsg({ type: 'error', text: t('msg.serverDeleteFailed', { msg: res.message }) })
+        }
+      }
+      await softDeleteReports([record.id], 'walk')
+      return
+    }
+    if (record.type === 'feishu') {
+      // 飞书文档记录：同步把对应飞书文档移入飞书回收站；失败仅提示（本地记录仍删除，避免记录残留无法清理）
+      if (
+        !(await confirmDialog({
+          message: record.url ? t('page.confirmDeleteFeishuRecord') : t('page.confirmDeleteRecord'),
+          tone: 'danger'
+        }))
+      ) {
+        return
+      }
+      if (record.url) {
+        const res = await window.electronAPI.feishuDeleteDoc(record.url)
+        if (!res.ok) {
+          setResultMsg({ type: 'error', text: t('msg.feishuDeleteFailed', { msg: res.message }) })
+        }
+      }
+      await softDeleteReports([record.id], 'walk')
+      return
+    }
     if (!(await confirmDialog({ message: t('page.confirmDeleteRecord'), tone: 'danger' }))) return
     await softDeleteReports([record.id], 'walk')
   }
@@ -1664,13 +2454,25 @@ renderAll();
   }
 
   /** 验收通过：写入页面验收状态，分析报告列表状态列联动显示「已完成」；
-   *  同时把当前页面的标注状态全部置为「已修复」 */
+   *  同时把当前页面的标注状态全部置为「已修复」，并把该页面推送的禅道 Bug 标记为已解决 */
   const handleAccept = async () => {
     if (!page) return
     const ok = await confirmDialog({ message: t('page.confirmAccept', { name: page.pageName }) })
     if (!ok) return
     await db.pages.update(page.id, { accepted: true, acceptedAt: Date.now() })
     await db.issues.where('pageId').equals(page.id).modify({ status: 'fixed' })
+    // 同步解决禅道 Bug：该页面推送过的禅道记录（排除软删）逐条 resolve；失败仅提示，不影响验收结果
+    const records = await db.reportRecords.where('pageId').equals(page.id).toArray()
+    const bugIds = records
+      .filter((r) => r.type === 'zentao' && !r.deletedAt)
+      .map((r) => r.url?.match(/bug-view-(\d+)\.html/)?.[1])
+      .filter((x): x is string => !!x)
+    const failed: string[] = []
+    for (const bugId of bugIds) {
+      const res = await window.electronAPI.zentaoResolveBug(bugId)
+      if (!res.ok) failed.push(`#${bugId}`)
+    }
+    if (failed.length) setResultMsg({ type: 'warn', text: t('msg.zentaoResolveFailed', { ids: failed.join('、') }) })
   }
 
   /** 取消验收：状态恢复为「进行中」 */
@@ -1696,12 +2498,13 @@ renderAll();
       </div>
 
       <div className="card export-card">
+        {/* 文档导出目标 tab：仅显示设置 → 应用授权 中已配置的平台 */}
         <div className="segmented export-doc-seg" title={t('page.segTitle')}>
-          {docTargets.map((d) => (
+          {readyTargets.map((d) => (
             <button
               key={d.key}
               type="button"
-              className={`segment-item${docTarget === d.key ? ' active' : ''}`}
+              className={`segment-item${activeTarget?.key === d.key ? ' active' : ''}`}
               onClick={() => setDocTarget(d.key)}
             >
               {d.label}
@@ -1721,6 +2524,41 @@ renderAll();
           {t('page.issueSummary', { total, pending })}
         </p>
         <p className="export-note">{t('page.interactiveNote')}</p>
+        {/* 导出范围（多组时显示）：仅当前组 = 原有单组逻辑；全部组 = 合并报告（分组分页，每组自带组名标题） */}
+        {groupList.length > 1 && (
+          <div className="export-scope-row">
+            <span className="export-scope-label">{t('page.exportScopeLabel')}</span>
+            <div className="segmented">
+              <button
+                type="button"
+                className={`segment-item${exportScope === 'current' ? ' active' : ''}`}
+                onClick={() => setExportScope('current')}
+              >
+                {t('page.exportScopeCurrent')}
+              </button>
+              <button
+                type="button"
+                className={`segment-item${exportScope === 'all' ? ' active' : ''}`}
+                onClick={() => setExportScope('all')}
+              >
+                {t('page.exportScopeAll', { n: groupList.length })}
+              </button>
+            </div>
+          </div>
+        )}
+        {/* 当前组选择（多组时显示）：「当前组」范围按此组取数；工作台跳转默认带入激活组 */}
+        {groupList.length > 1 && (
+          <div className="export-scope-row">
+            <span className="export-scope-label">{t('page.groupLabel')}</span>
+            <USelect
+              className="export-group-select"
+              value={activeGroupId}
+              onChange={setActiveGroup}
+              searchable={groupList.length > 7}
+              options={groupList.map((g) => ({ value: g.id, label: g.name }))}
+            />
+          </div>
+        )}
         {/* 备选参考问题（P3）导出开关：默认不导出；开启后仅收录清单中已勾选的备选项（HTML 与在线文档口径一致） */}
         {optionalCount > 0 && (
           <label className="export-optional-row" title={t('page.includeOptionalTip')}>
@@ -1732,27 +2570,82 @@ renderAll();
             <span>{t('page.includeOptional', { checked: optionalCheckedCount, total: optionalCount })}</span>
           </label>
         )}
+        {/* 导出目标改为一体式下拉（导出按钮右侧箭头），此处不再单独占一行 */}
         <div className="wizard-actions export-actions">
           <div className="export-actions-left">
-            <button className="btn-primary" onClick={handleExport} disabled={exporting || feishuLoading || !page}>
-              {exporting ? t('page.exporting') : t('page.exportHtmlBtn')}
-            </button>
-            <button
-              className="btn-secondary"
-              onClick={handleCreateDoc}
-              disabled={feishuLoading || exporting || !page}
-              title={
-                docTarget === 'feishu'
-                  ? feishuReady
-                    ? t('page.feishuReadyTip')
-                    : t('page.feishuNotReadyTip')
-                  : t('page.docReadyTip', {
-                      name: docTargets.find((d) => d.key === docTarget)!.name
-                    })
-              }
-            >
-              {feishuLoading ? t('page.creating') : docTargets.find((d) => d.key === docTarget)!.btn}
-            </button>
+            {/* 一体式下拉导出按钮：主按钮按当前默认目标导出，右侧箭头展开菜单选择「导出到本地 / 上传到服务器」并立即执行 */}
+            <div className="export-split">
+              <button
+                className={`btn-primary${serverReady ? ' export-split-main' : ''}`}
+                onClick={() => handleExport()}
+                disabled={exporting || feishuLoading || !page}
+              >
+                {exporting ? t('page.exporting') : t('page.exportHtmlBtn')}
+              </button>
+              {serverReady && (
+                <>
+                  <button
+                    type="button"
+                    className="btn-primary export-split-caret"
+                    onClick={() => setDestMenuOpen((v) => !v)}
+                    disabled={exporting || feishuLoading || !page}
+                    title={t('page.exportDestTip')}
+                    aria-label={t('page.exportDestLabel')}
+                  >
+                    <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                      <path d="m6 9 6 6 6-6" />
+                    </svg>
+                  </button>
+                  {destMenuOpen && (
+                    <>
+                      <div className="export-split-backdrop" onClick={() => setDestMenuOpen(false)} />
+                      <div className="export-split-menu" role="menu">
+                        {(['local', 'server'] as const).map((d) => (
+                          <button
+                            key={d}
+                            type="button"
+                            role="menuitem"
+                            className={`export-split-item${exportDest === d ? ' active' : ''}`}
+                            onClick={() => void chooseDest(d)}
+                          >
+                            <svg className="export-split-check" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                              <path d="M20 6 9 17l-5-5" />
+                            </svg>
+                            <span>{d === 'local' ? t('page.exportDestLocal') : t('page.exportDestServer')}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </>
+              )}
+            </div>
+            {activeTarget && (
+              <button
+                className="btn-secondary"
+                onClick={handleCreateDoc}
+                disabled={feishuLoading || exporting || !page}
+                title={
+                  activeTarget.key === 'feishu'
+                    ? feishuReady
+                      ? t('page.feishuReadyTip')
+                      : t('page.feishuNotReadyTip')
+                    : t('page.docReadyTip', { name: activeTarget.name })
+                }
+              >
+                {feishuLoading ? t('page.creating') : activeTarget.btn}
+              </button>
+            )}
+            {zentaoReady && (
+              <button
+                className="btn-secondary"
+                onClick={handlePushZentao}
+                disabled={zentaoLoading || exporting || feishuLoading || !page}
+                title={t('page.zentaoReadyTip')}
+              >
+                {showZentaoPanel ? t('page.zentaoCollapse') : t('page.zentaoPushBtn')}
+              </button>
+            )}
           </div>
           <div className="export-actions-right">
             {page?.accepted ? (
@@ -1774,6 +2667,109 @@ renderAll();
             )}
           </div>
         </div>
+        {/* 禅道推送面板：产品 / 指派人必选（记上次选择），模块跟随产品联动，执行可选；严重度按最严重问题自动计算 */}
+        {zentaoReady && showZentaoPanel && (
+          <div className="zentao-panel">
+            <div className="zentao-panel-head">
+              <span className="zentao-panel-title">{t('page.zentaoPanelTitle')}</span>
+              <span className="zentao-sev-badge">
+                {t('zentao.severityAuto', { n: ztSevPreview, label: t(`zentao.sev.${ztSevPreview}`) })}
+              </span>
+            </div>
+            <div className="zentao-form">
+              {/* 推送范围（多组时显示）：当前组 = 原有单组推送；全部组 = 各组问题合并为一份 Bug 推送 */}
+              {groupList.length > 1 && (
+                <div className="zentao-field">
+                  <span>{t('page.ztScopeLabel')}</span>
+                  <div className="segmented">
+                    <button
+                      type="button"
+                      className={`segment-item${ztScope === 'current' ? ' active' : ''}`}
+                      onClick={() => setZtScope('current')}
+                    >
+                      {t('page.ztScopeCurrent')}
+                    </button>
+                    <button
+                      type="button"
+                      className={`segment-item${ztScope === 'all' ? ' active' : ''}`}
+                      onClick={() => setZtScope('all')}
+                    >
+                      {t('page.ztScopeAll', { n: groupList.length })}
+                    </button>
+                  </div>
+                </div>
+              )}
+              <div className="zentao-field">
+                <span>{t('zentao.product')}</span>
+                <USelect
+                  value={ztProductId}
+                  onChange={setZtProductId}
+                  searchable={ztProducts.length > 7}
+                  options={ztProducts.map((p) => ({ value: p.id, label: p.name }))}
+                  placeholder={t('zentao.productPlaceholder')}
+                />
+              </div>
+              <div className="zentao-field">
+                <span>{t('zentao.module')}</span>
+                <USelect
+                  value={ztModule}
+                  onChange={setZtModule}
+                  searchable={ztModules.length > 7}
+                  options={[
+                    { value: '0', label: t('zentao.moduleRoot') },
+                    ...ztModules.map((m) => ({ value: m.id, label: m.name }))
+                  ]}
+                />
+              </div>
+              {ztStories.length > 0 && (
+                <div className="zentao-field">
+                  <span>{t('zentao.story')}</span>
+                  <USelect
+                    value={ztStory}
+                    onChange={setZtStory}
+                    searchable={ztStories.length > 7}
+                    options={[
+                      { value: '0', label: t('zentao.storyNone') },
+                      ...ztStories.map((s) => ({ value: s.id, label: s.name }))
+                    ]}
+                  />
+                </div>
+              )}
+              <div className="zentao-field">
+                <span>{t('zentao.assignee')}</span>
+                <USelect
+                  value={ztAssignee}
+                  onChange={setZtAssignee}
+                  searchable={ztUsers.length > 7}
+                  options={ztUsers.map((u) => ({ value: u.id, label: u.name }))}
+                  placeholder={t('zentao.assigneePlaceholder')}
+                />
+              </div>
+              {ztExecutions.length > 0 && (
+                <div className="zentao-field">
+                  <span>{t('zentao.execution')}</span>
+                  <USelect
+                    value={ztExecution}
+                    onChange={setZtExecution}
+                    searchable={ztExecutions.length > 7}
+                    options={ztExecutions.map((e) => ({ value: e.id, label: e.name }))}
+                    placeholder={t('zentao.executionPlaceholder')}
+                  />
+                </div>
+              )}
+              <button
+                className="btn-primary"
+                onClick={doZentao}
+                disabled={zentaoLoading || !ztProductId || !ztAssignee}
+                title={t('page.zentaoReadyTip')}
+              >
+                {zentaoLoading ? t('page.zentaoPushing') : t('zentao.submit')}
+              </button>
+            </div>
+            {ztOptionsLoading && <p className="export-note">{t('page.zentaoLoadingOptions')}</p>}
+            <p className="export-note">{t('zentao.attachNote')}</p>
+          </div>
+        )}
         {resultMsg && <p className={`export-result ${resultMsg.type}`}>{resultMsg.text}</p>}
       </div>
 
@@ -1793,7 +2789,7 @@ renderAll();
                 title={t('page.viewReportTip')}
               >
                 <div className="report-history-main">
-                  <span className="badge badge-primary report-history-type-badge" title={typeLabel[record.type] || record.type}>
+                  <span className={`badge ${typeBadgeClass[record.type] || 'badge-local'} report-history-type-badge`} title={typeLabel[record.type] || record.type}>
                     {typeLabel[record.type] || record.type}
                   </span>
                   <span className="report-history-name">{record.name}</span>
@@ -1851,7 +2847,12 @@ renderAll();
             <p className="modal-confirm-text">
               {t('page.unreviewedBody', {
                 n: unreviewed,
-                target: pendingAction === 'feishu' ? t('type.feishu') : t('page.thisExportReport')
+                target:
+                  pendingAction === 'feishu'
+                    ? t('type.feishu')
+                    : pendingAction === 'zentao'
+                      ? t('type.zentao')
+                      : t('page.thisExportReport')
               })}
             </p>
             <div className="modal-actions">
@@ -1874,6 +2875,9 @@ renderAll();
                     doExport()
                   } else if (pendingAction === 'tencent') {
                     doTencent()
+                  } else if (pendingAction === 'zentao') {
+                    setShowZentaoPanel(true)
+                    if (!ztProducts.length) void loadZentaoOptions()
                   } else {
                     doFeishu()
                   }
@@ -1883,7 +2887,9 @@ renderAll();
                   ? t('page.continueCreateFeishu')
                   : pendingAction === 'tencent'
                     ? t('page.continueCreateTencent')
-                    : t('page.continueExport')}
+                    : pendingAction === 'zentao'
+                      ? t('page.continueCreateZentao')
+                      : t('page.continueExport')}
               </button>
             </div>
           </div>

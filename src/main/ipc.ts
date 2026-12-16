@@ -19,6 +19,9 @@ import {
 import { registerAiHandlers } from './ai'
 import { registerAssistantHandlers } from './assistant'
 import { registerFeishuHandlers } from './feishu'
+import { registerZentaoHandlers } from './zentao'
+import { registerZentaoWatchHandlers } from './zentaoWatcher'
+import { registerReportServerHandlers } from './reportServer'
 import { registerDocExportHandlers } from './docExport'
 import { fetchFigmaDesign, fetchFigmaFileMeta, fetchFigmaNodeSize, proxyFetch, setFigmaCustomProxy } from './figma'
 import { syncSpecTokens } from './specSync'
@@ -55,6 +58,19 @@ let trashDir = ''
 function ensureDataDirs(): void {
   // 数据目录：默认 userData/walkthrough-data；设置工作区文件夹后数据迁移至该处（config.workspaceDir）
   configPath = join(app.getPath('userData'), 'walkthrough-config.json')
+  // 全新安装（配置文件不存在）默认关闭「设计规范功能」与「AI 小助手」，写入显式 false；
+  // 老用户升级时配置文件已存在，不覆盖其既有设置。渲染层各读取处均为「显式 false 才关」约定，无需改动
+  if (!existsSync(configPath)) {
+    try {
+      writeFileSync(
+        configPath,
+        JSON.stringify({ specMenuEnabled: false, aiAssistantVisible: false }, null, 2),
+        'utf-8'
+      )
+    } catch (err) {
+      console.warn('[IPC] 全新安装默认配置写入失败:', err)
+    }
+  }
   const saved = getConfigData()['workspaceDir']
   const custom = typeof saved === 'string' && saved.trim() && isAbsolute(saved.trim()) ? saved.trim() : ''
   dataDir = custom || join(app.getPath('userData'), 'walkthrough-data')
@@ -126,6 +142,17 @@ export function getConfigData(): Record<string, unknown> {
   }
 }
 
+/** 写入单个配置键（供主进程各模块复用，如禅道提醒状态快照） */
+export function setConfigData(key: string, value: unknown): void {
+  const configData = getConfigData()
+  configData[key] = value
+  try {
+    writeFileSync(configPath, JSON.stringify(configData, null, 2), 'utf-8')
+  } catch (err) {
+    console.warn('[IPC] 配置写入失败:', key, err)
+  }
+}
+
 /** 应用 MCP 管理中已启用服务的自定义代理到 Figma 网络层（多个启用服务取第一个配置了代理的） */
 function applyMcpProxy(): void {
   const cfg = getConfigData()
@@ -137,10 +164,13 @@ function applyMcpProxy(): void {
 
 export function registerIpcHandlers(): void {
   ensureDataDirs()
+  registerZentaoWatchHandlers()
   migrateLegacyWorkspace()
   registerAiHandlers()
   registerAssistantHandlers()
   registerFeishuHandlers()
+  registerZentaoHandlers()
+  registerReportServerHandlers()
   registerDocExportHandlers()
   registerGateHandlers()
   registerCaptureHandlers()
@@ -609,7 +639,9 @@ export function registerIpcHandlers(): void {
       const layeredCfg = normalizeLayeredTolerance(
         getConfigData()[LAYERED_TOLERANCE_KEY] as Partial<LayeredToleranceConfig> | undefined
       )
-      const layered = layeredCfg.enabled ? computeLayered(pairs, layeredCfg, viewport) : undefined
+      const layered = layeredCfg.enabled
+        ? computeLayered(pairs, layeredCfg, viewport, diffs)
+        : undefined
       return { ok: true, pairs, diffs, exemptDiffs, unmatchedDesignCount, unmatchedDomCount, layered }
     }
   )

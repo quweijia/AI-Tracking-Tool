@@ -9,6 +9,7 @@ export default {
   typeProject: 'Projects',
   typeFolder: 'Folders',
   typePage: 'Pages',
+  typeGroup: 'Groups',
   typeReport: 'Reports',
   reportGroupSummary: '{{n}} reports',
   locationRoot: 'Root',

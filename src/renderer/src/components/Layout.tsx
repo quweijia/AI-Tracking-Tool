@@ -23,6 +23,89 @@ const SIDEBAR_MIN_WIDTH = 180
 const SIDEBAR_MAX_WIDTH = 420
 const clampSidebarWidth = (w: number) => Math.round(Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, w)))
 
+/** 禅道指派提醒消息载荷（与主进程 zentao-watch:state 一致） */
+interface ZentaoBellSnapshot {
+  enabled: boolean
+  lastStatus: 'ok' | 'error' | 'auth' | 'paused' | null
+  authExpired: boolean
+  messages: { id: string; kind: 'task' | 'bug'; refId: string; title: string; url: string; time: number; read: boolean }[]
+  unread: number
+}
+
+/** 禅道指派提醒铃铛（顶栏设置入口左侧）：未读角标 + 下拉消息列表；功能未开启时不渲染，不占任何资源 */
+function ZentaoBell() {
+  const { t } = useTranslation('settings')
+  const [snap, setSnap] = useState<ZentaoBellSnapshot | null>(null)
+  const [open, setOpen] = useState(false)
+
+  useEffect(() => {
+    window.electronAPI.zentaoWatchGetState().then((s) => setSnap(s))
+    const off = window.electronAPI.zentaoWatchOnUpdate((payload) => setSnap(payload as ZentaoBellSnapshot))
+    return off
+  }, [])
+
+  // 功能关闭或主进程未加载新通道（应用未重启）时不渲染
+  if (!snap?.enabled) return null
+
+  const toggle = () => {
+    setOpen((o) => {
+      const next = !o
+      if (next && snap.unread > 0) void window.electronAPI.zentaoWatchMarkRead('all')
+      return next
+    })
+  }
+
+  const openItem = (m: ZentaoBellSnapshot['messages'][number]) => {
+    if (m.url) void window.electronAPI.zentaoWatchOpenTask(m.url)
+    void window.electronAPI.zentaoWatchMarkRead([m.id])
+    setOpen(false)
+  }
+
+  const timeLabel = (time: number): string => new Date(time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+
+  return (
+    <div className="zw-bell-wrap">
+      <button type="button" className={`topbar-icon-btn${open ? ' active' : ''}`} onClick={toggle} title={t('zwBellTitle')}>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" />
+          <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
+        </svg>
+        {snap.unread > 0 && <i className="zw-bell-badge">{snap.unread > 9 ? '9+' : snap.unread}</i>}
+      </button>
+      {open && (
+        <>
+          <div className="zw-bell-backdrop" onClick={() => setOpen(false)} />
+          <div className="zw-bell-menu" role="menu">
+            <div className="zw-bell-head">
+              <span>{t('zwBellTitle')}</span>
+              {snap.messages.length > 0 && (
+                <button type="button" className="zw-bell-clear" onClick={() => void window.electronAPI.zentaoWatchClearMessages()}>
+                  {t('zwClear')}
+                </button>
+              )}
+            </div>
+            {snap.messages.length === 0 ? (
+              <div className="zw-bell-empty">{t('zwEmpty')}</div>
+            ) : (
+              <div className="zw-bell-list">
+                {snap.messages.map((m) => (
+                  <button key={m.id} type="button" role="menuitem" className={`zw-bell-item${m.read ? '' : ' unread'}`} onClick={() => openItem(m)}>
+                    <span className={`zw-bell-tag${m.kind === 'bug' ? ' bug' : ''}${m.url ? '' : ' sys'}`}>
+                      {m.url ? t(m.kind === 'task' ? 'zwKindTask' : 'zwKindBug') : t('zwKindSystem')}
+                    </span>
+                    <span className="zw-bell-item-title">{m.title}</span>
+                    <span className="zw-bell-item-time">{timeLabel(m.time)}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
 function SearchIcon() {
   return (
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden>
@@ -395,6 +478,9 @@ function BotIcon() {
   )
 }
 
+/** 报告服务器 icon（机架服务器） */
+
+
 /** 设置模式下侧边栏替换为设置分区导航（与设置页内容区经 zustand 同步） */
 function SettingsNav() {
   const { tab, setTab } = useSettingsStore()
@@ -711,6 +797,16 @@ function SidebarTree() {
     window.addEventListener('spec-menu-change', load)
     return () => window.removeEventListener('spec-menu-change', load)
   }, [])
+
+  // 记录最近一次非设置页路由（设置页「返回应用」判断返回目标用）
+  useEffect(() => {
+    if (location.pathname === '/settings') return
+    try {
+      sessionStorage.setItem('app-prev-path', location.pathname + location.search)
+    } catch {
+      /* sessionStorage 不可用时忽略 */
+    }
+  }, [location.pathname, location.search])
 
   /** 文件夹 → 其下页面 */
   const pagesByFolder = useMemo(() => {
@@ -1542,7 +1638,12 @@ export default function Layout({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (runningTasks.length === 0) return
     const onClick = (e: MouseEvent) => {
-      const a = (e.target as HTMLElement).closest('a[href]') as HTMLAnchorElement | null
+      const el = e.target as HTMLElement
+      // 卡片上的编辑/删除按钮、内联重命名输入框等控件自带 preventDefault+stopPropagation
+      // 阻断链接导航；本监听在 document capture 阶段先于 React 执行，若不放行会吞掉控件
+      // 点击（编辑/删除不生效）并误触跳页
+      if (el.closest('button, input, textarea, select')) return
+      const a = el.closest('a[href]') as HTMLAnchorElement | null
       if (!a) return
       const href = a.getAttribute('href') ?? ''
       if (!href.startsWith('#/')) return
@@ -1627,8 +1728,18 @@ export default function Layout({ children }: { children: ReactNode }) {
           />
           {/* 模式切换按钮：标题右侧 16px，悬停标题时浮现（AI走查 ↔ 产品标注） */}
           <div className="topbar-title-zone">
-            {/* 固定最小宽度：两种模式标题宽度不同，避免切换时右侧按钮左右移动 */}
-            <span className="topbar-title-text">{productMode ? t('productAppName') : t('appName')}</span>
+            {/* 固定最小宽度：两种模式标题宽度不同，避免切换时右侧按钮左右移动；
+                主品牌「视序」加粗展示，副标题「AI 走查工作台」弱化为浅色小字 */}
+            <span className="topbar-title-text">
+              {productMode ? (
+                t('productAppName')
+              ) : (
+                <>
+                  <span className="topbar-brand-name">{t('appBrand')}</span>
+                  <span className="topbar-brand-sub">{t('appSubtitle')}</span>
+                </>
+              )}
+            </span>
             <button
               type="button"
               className={`topbar-icon-btn mode-toggle-btn${modeSwitching ? ' switching' : ''}`}
@@ -1660,6 +1771,8 @@ export default function Layout({ children }: { children: ReactNode }) {
           >
             {theme === 'dark' ? <SunIcon /> : <MoonIcon />}
           </button>
+          {/* 禅道指派提醒（功能开启后显示）：未读角标 + 下拉消息列表 */}
+          <ZentaoBell />
           <button
             type="button"
             className={`topbar-icon-btn ${isSettings ? 'active' : ''}`}

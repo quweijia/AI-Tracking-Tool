@@ -18,6 +18,8 @@ export default {
   heroArtAlt: 'AI illustration',
   filterByProjectTitle: 'Filter reports by project',
   allProjects: 'All projects',
+  filterByStatusTitle: 'Filter reports by status',
+  statusAll: 'All statuses',
   searchPlaceholder: 'Search report or project name...',
   toggleView: 'Toggle view',
   gridView: 'Grid view',

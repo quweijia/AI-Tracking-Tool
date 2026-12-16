@@ -113,6 +113,8 @@ export default function ReportsPage() {
   const [msg, setMsg] = useState<OpenMsg>(null)
   /** 项目筛选：all / projectId */
   const [projectFilter, setProjectFilter] = useState<string>('all')
+  /** 状态筛选：all / done 已完成（页面已验收）/ doing 进行中（页面未验收）；产品模式无状态概念 */
+  const [statusFilter, setStatusFilter] = useState<'all' | 'done' | 'doing'>('all')
   /** 关键词搜索（页面名 / 项目名 / 报告文件名） */
   const [keyword, setKeyword] = useState('')
   /** 视图模式：列表 / 网格 */
@@ -170,11 +172,16 @@ export default function ReportsPage() {
       .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
   }, [records, projects])
 
+  /** 组状态：与列表状态列同一判定——页面已验收 → 已完成，未验收 → 进行中；产品模式无状态（null） */
+  const groupStatus = (g: ReportGroup): 'done' | 'doing' | null =>
+    productMode ? null : pages.find((p) => p.id === g.pageId)?.accepted ? 'done' : 'doing'
+
   /** 筛选 + 搜索 */
   const filtered = useMemo(() => {
     const k = keyword.trim().toLowerCase()
     return groups.filter((g) => {
       if (projectFilter !== 'all' && g.projectId !== projectFilter) return false
+      if (statusFilter !== 'all' && groupStatus(g) !== statusFilter) return false
       if (k) {
         const hit =
           g.pageName.toLowerCase().includes(k) ||
@@ -185,7 +192,7 @@ export default function ReportsPage() {
       return true
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [groups, projectFilter, keyword, projects])
+  }, [groups, projectFilter, statusFilter, keyword, projects, pages])
 
   /** 分页（组维度） */
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize))
@@ -368,21 +375,40 @@ export default function ReportsPage() {
 
       {/* ===== 报告列表卡片 ===== */}
       <div className="card reports-card">
-        {/* 工具栏：项目筛选（与设置页语言下拉同款 USelect）+ 搜索 + 视图切换 */}
+        {/* 工具栏：项目/状态筛选（左组）+ 搜索 + 视图切换（右组） */}
         <div className="reports-toolbar">
-          <USelect
-            className="reports-project-select"
-            value={projectFilter}
-            onChange={(v) => {
-              setProjectFilter(v)
-              setPage(1)
-            }}
-            title={t('filterByProjectTitle')}
-            options={[
-              { value: 'all', label: t('allProjects') },
-              ...projectOptions.map((p) => ({ value: p.id, label: p.name }))
-            ]}
-          />
+          <div className="reports-toolbar-filters">
+            <USelect
+              className="reports-project-select"
+              value={projectFilter}
+              onChange={(v) => {
+                setProjectFilter(v)
+                setPage(1)
+              }}
+              title={t('filterByProjectTitle')}
+              options={[
+                { value: 'all', label: t('allProjects') },
+                ...projectOptions.map((p) => ({ value: p.id, label: p.name }))
+              ]}
+            />
+            {/* 状态筛选（已完成/进行中）：产品模式报告无验收状态，不显示 */}
+            {!productMode && (
+              <USelect
+                className="reports-status-select"
+                value={statusFilter}
+                onChange={(v) => {
+                  setStatusFilter(v as 'all' | 'done' | 'doing')
+                  setPage(1)
+                }}
+                title={t('filterByStatusTitle')}
+                options={[
+                  { value: 'all', label: t('statusAll') },
+                  { value: 'done', label: t('statusDone') },
+                  { value: 'doing', label: t('statusDoing') }
+                ]}
+              />
+            )}
+          </div>
           <div className="reports-toolbar-right">
             <label className="reports-search">
               <SearchIcon />

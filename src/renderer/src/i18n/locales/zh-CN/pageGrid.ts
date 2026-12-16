@@ -20,5 +20,10 @@ export default {
   // 分节折叠头
   foldersSection: '文件夹',
   pagesSection: '页面',
+  // 验收状态筛选 + 卡片角标
+  filterAll: '全部',
+  filterAccepted: '已验收',
+  filterPending: '未验收',
+  acceptedBadge: '已验收',
   deleteSelected: '删除所选'
 }

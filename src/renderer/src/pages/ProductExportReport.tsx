@@ -6,6 +6,7 @@ import { productDb, ProductAnnotation, ProductPage, bySort } from '../db/product
 import { Category, Severity, ISSUE_STATUS_LABELS, CATEGORY_LABELS, SEVERITY_LABELS } from '../db'
 import type { IssueStatus } from '../db'
 import { db, genId as uiGenId, softDeleteReports } from '../db'
+import type { ReportRecord } from '../db'
 import { confirmDialog } from '../components/ConfirmDialog'
 import { toIntMeasureValue } from './ProductAnnotationCanvasPage'
 import { inkFor } from '../components/AnnotationCanvas'
@@ -202,6 +203,7 @@ const compositeAnnotations = (imageBase64: string, issues: ReportIssue[]): Promi
           ctx.fillStyle = color
           ctx.fillText(text, x, y)
         }
+
         issues.forEach((i) => {
           const color = sevDrawColor(i)
           const x = i.x * W
@@ -285,15 +287,85 @@ const compositeAnnotations = (imageBase64: string, issues: ReportIssue[]): Promi
             const lh = 18 * s
             lines.forEach((ln, idx) => haloText(ln, x + 16 * s, y - ((lines.length - 1) / 2) * lh + idx * lh, color, 14, 'start'))
           } else if (i.shape === 'picker') {
+            // 吸色标注：尖角气泡胶囊指向取样点（序号 + 取样色圆片 + 色值/描述），右侧放不下时翻转到点位左侧
+            ctx.font = `${12 * s}px "PingFang SC", "Microsoft YaHei", sans-serif`
+            const label = i.sampleColor || (i.description || '')
+            const tw = label ? ctx.measureText(label).width : 0
+            const numD = 18 * s
+            const chipD = 14 * s
+            const gap = 4 * s
+            const padL = 6 * s
+            const padR = 10 * s
+            const tip = 9 * s
+            const bh = 24 * s
+            const iw = padL + numD + (i.sampleColor ? gap + chipD : 0) + (label ? gap + tw : 0) + padR
+            const flip = x + tip + iw > W - 4 * s
+            const x0 = flip ? Math.max(4 * s, x - tip - iw) : Math.max(x + tip, tip + 4 * s)
+            const y0 = y - bh / 2
+            // 气泡胶囊：白底圆角矩形 + 彩边
             ctx.beginPath()
-            ctx.arc(x, y, 7 * s, 0, Math.PI * 2)
-            ctx.fillStyle = i.sampleColor || color
+            ctx.roundRect(x0, y0, iw, bh, bh / 2)
+            ctx.fillStyle = '#ffffff'
             ctx.fill()
-            ctx.lineWidth = 1.5 * s
-            ctx.strokeStyle = '#ffffff'
+            ctx.lineWidth = 2 * s
+            ctx.strokeStyle = color
             ctx.stroke()
-            if (i.sampleColor) haloText(i.sampleColor, x + 11 * s, y, color, 12, 'start')
-            badge(x - 12 * s, y, i.no, color)
+            // 尖角：白底三角根部伸入胶囊 3s（白 fill 盖掉连接段边框，轮廓在尾巴处断开），仅描两条彩斜边（根边不描）
+            const root = 3 * s
+            ctx.beginPath()
+            if (flip) {
+              ctx.moveTo(x0 + iw - root, y - 7 * s)
+              ctx.lineTo(x0 + iw + tip, y)
+              ctx.lineTo(x0 + iw - root, y + 7 * s)
+            } else {
+              ctx.moveTo(x0 + root, y - 7 * s)
+              ctx.lineTo(x0 - tip, y)
+              ctx.lineTo(x0 + root, y + 7 * s)
+            }
+            ctx.closePath()
+            ctx.fillStyle = '#ffffff'
+            ctx.fill()
+            ctx.beginPath()
+            if (flip) {
+              ctx.moveTo(x0 + iw + tip, y)
+              ctx.lineTo(x0 + iw - root, y - 7 * s)
+              ctx.moveTo(x0 + iw + tip, y)
+              ctx.lineTo(x0 + iw - root, y + 7 * s)
+            } else {
+              ctx.moveTo(x0 - tip, y)
+              ctx.lineTo(x0 + root, y - 7 * s)
+              ctx.moveTo(x0 - tip, y)
+              ctx.lineTo(x0 + root, y + 7 * s)
+            }
+            ctx.lineWidth = 2 * s
+            ctx.strokeStyle = color
+            ctx.stroke()
+            // 内容：序号徽章 / 取样色圆片 / 色值文本
+            let cx = x0 + padL + numD / 2
+            badge(cx, y, i.no, color)
+            cx += numD / 2 + gap
+            if (i.sampleColor) {
+              ctx.beginPath()
+              ctx.arc(cx + chipD / 2, y, chipD / 2, 0, Math.PI * 2)
+              ctx.fillStyle = i.sampleColor
+              ctx.fill()
+              ctx.lineWidth = 1.5 * s
+              ctx.strokeStyle = '#ffffff'
+              ctx.stroke()
+              // 白色等浅色取样在白底胶囊上会隐形：白描边外再补一圈细灰描边兜底
+              ctx.beginPath()
+              ctx.arc(cx + chipD / 2, y, chipD / 2 + 1.25 * s, 0, Math.PI * 2)
+              ctx.lineWidth = 1 * s
+              ctx.strokeStyle = 'rgba(31,39,51,.16)'
+              ctx.stroke()
+              cx += chipD + gap
+            }
+            if (label) {
+              ctx.font = `${12 * s}px "PingFang SC", "Microsoft YaHei", sans-serif`
+              ctx.textAlign = 'start'
+              ctx.fillStyle = '#1f2733'
+              ctx.fillText(label, cx, y + 0.5)
+            }
           }
         })
         resolve(canvas.toDataURL('image/jpeg', 0.88))
@@ -320,12 +392,15 @@ function buildPageCanvas(key: string, pageName: string, pageImage: string, issue
         els = [`<div class="mk mk-pin sev-${i.severity}" data-id="${esc(i.id)}" style="left:${i.x * 100}%;top:${i.y * 100}%"><span class="mk-num">${i.no}</span></div>`]
       } else if (shape === 'text') {
         // 与 UI 走查报告一致：序号内嵌胶囊左端锚定标注点（即点位标记），贴右缘时由运行时避让翻转到左侧
-        els = [`<div class="mk mk-label sev-${i.severity}" data-id="${esc(i.id)}" style="left:${i.x * 100}%;top:${i.y * 100}%"><span class="mk-num">${i.no}</span><span class="mk-text">${esc(i.description || '')}</span></div>`]
+        els = [`<div class="mk mk-label sev-${i.severity}" data-id="${esc(i.id)}" style="left:${i.x * 100}%;top:${i.y * 100}%"><i class="mk-label-tip"></i><span class="mk-num">${i.no}</span><span class="mk-text">${esc(i.description || '')}</span></div>`]
       } else if (shape === 'picker') {
-        // 与 UI 走查报告一致：序号 + 取样色圆片 + 色值文本内嵌同一胶囊，锚定标注点
+        // 与 UI 走查报告一致：序号 + 取样色圆片 + 色值文本内嵌同一胶囊；胶囊左端实心尖角指向取样像素，
+        // 贴右缘避让翻转移位后由右端尖角接管，点位始终可精确定位
         const pickText = i.sampleColor ? i.sampleColor : esc(i.description || '')
         const pickChip = i.sampleColor ? `<span class="mk-pick-chip" style="background:${esc(i.sampleColor)}"></span>` : ''
-        els = [`<div class="mk mk-pick sev-${i.severity}" data-id="${esc(i.id)}" style="left:${i.x * 100}%;top:${i.y * 100}%"><span class="mk-num">${i.no}</span>${pickChip}<span class="mk-pick-text">${pickText}</span></div>`]
+        els = [
+          `<div class="mk mk-pick sev-${i.severity}" data-id="${esc(i.id)}" style="left:${i.x * 100}%;top:${i.y * 100}%"><i class="mk-pick-tip"></i><span class="mk-num">${i.no}</span>${pickChip}<span class="mk-pick-text">${pickText}</span></div>`,
+        ]
       } else if (shape === 'measure') {
         // 仅生成序号徽章，SVG 测量线移至独立 overlay
         const mv = Math.abs(i.width) < Math.abs(i.height)
@@ -357,7 +432,6 @@ function buildPageCanvas(key: string, pageName: string, pageImage: string, issue
         <button type="button" data-zoom="out" title="缩小">−</button>
         <span class="zoom-val">100%</span>
         <button type="button" data-zoom="in" title="放大">+</button>
-        <button type="button" class="z-reset" data-zoom="reset" title="重置为原始尺寸">1:1</button>
       </div></div>
       <div class="rep-canvas">
         <div class="rep-stage" id="stage-${key}">
@@ -449,18 +523,23 @@ function buildIssuePanel(issues: ReportIssue[]): string {
 </aside>`
 }
 
-/** 统计卡片 HTML */
+/** 统计卡片 HTML：全部/待修复/已修复/无法修复，点击可切换画板中标注的显隐（数字由运行时脚本按最新回复状态刷新） */
 function buildStats(issues: ReportIssue[]): string {
-  const sevCount: Record<string, number> = { major: 0, minor: 0, suggestion: 0 }
+  let pending = 0
+  let fixed = 0
+  let blocked = 0
   issues.forEach((i) => {
-    if (sevCount[i.severity] !== undefined) sevCount[i.severity]++
+    const st = i.status || 'pending'
+    if (st === 'fixed') fixed++
+    else if (st === 'blocked') blocked++
+    else pending++
   })
   return `
     <div class="stats">
-      <div class="stat"><div class="num">${issues.length}</div><div class="lbl">${esc('总计')}</div></div>
-      <div class="stat"><div class="num" style="color:var(--anno-major)">${sevCount.major}</div><div class="lbl">${esc('严重')}</div></div>
-      <div class="stat"><div class="num" style="color:var(--anno-minor)">${sevCount.minor}</div><div class="lbl">${esc('一般')}</div></div>
-      <div class="stat"><div class="num" style="color:var(--anno-suggestion)">${sevCount.suggestion}</div><div class="lbl">${esc('建议')}</div></div>
+      <button type="button" class="stat stat-btn active" data-stat="all"><div class="num" id="stat-all">${issues.length}</div><div class="lbl">${esc('全部')}</div></button>
+      <button type="button" class="stat stat-btn" data-stat="pending"><div class="num" id="stat-pending">${pending}</div><div class="lbl">${esc('待修复')}</div></button>
+      <button type="button" class="stat stat-btn" data-stat="fixed"><div class="num" id="stat-fixed" style="color:#16a34a">${fixed}</div><div class="lbl">${esc('已修复')}</div></button>
+      <button type="button" class="stat stat-btn" data-stat="blocked"><div class="num" id="stat-blocked" style="color:var(--anno-major)">${blocked}</div><div class="lbl">${esc('无法修复')}</div></button>
     </div>`
 }
 
@@ -504,6 +583,18 @@ export default function ProductExportReport() {
   const [docLoading, setDocLoading] = useState(false)
   /** 文档导出目标（飞书 / 腾讯 / 金山） */
   const [docTarget, setDocTarget] = useState<DocTargetKey>('feishu')
+  /** 各文档平台配置是否就绪（设置 → 应用授权 未配置的平台不出现在导出目标中） */
+  const [docReady, setDocReady] = useState<Record<DocTargetKey, boolean>>({
+    feishu: false,
+    tencent: false,
+    kingsoft: false
+  })
+  /** 报告服务器是否已配置（设置 → 服务器配置），配置后可选「上传到服务器」 */
+  const [serverReady, setServerReady] = useState(false)
+  /** HTML 报告导出目标：local 本地保存 / server 上传报告服务器（记忆上次选择，存 config.reportExportDest） */
+  const [exportDest, setExportDest] = useState<'local' | 'server'>('local')
+  /** 一体式下拉（导出按钮右侧箭头）是否展开 */
+  const [destMenuOpen, setDestMenuOpen] = useState(false)
   /** 目标按钮文案（按当前语言构建） */
   const docTargets = DOC_TARGET_KEYS.map((key) => ({
     key,
@@ -511,12 +602,27 @@ export default function ProductExportReport() {
     btn: t(`docTarget.${key}.btn`),
     name: t(`docTarget.${key}.name`),
   }))
+  /** 配置就绪的目标 tab；当前生效目标（选中目标未配置时回落到第一个已配置目标） */
+  const readyTargets = docTargets.filter((d) => docReady[d.key])
+  const activeTarget = readyTargets.find((d) => d.key === docTarget) ?? readyTargets[0]
 
-  // 检查飞书配置
+  // 检查各文档平台配置（决定导出目标 tab 显示哪些）
   useEffect(() => {
     window.electronAPI.getConfig().then((cfg) => {
       const f = (cfg.feishu ?? {}) as { appId?: string; appSecret?: string }
+      const tc = (cfg.tencentDocs ?? {}) as Record<string, string | undefined>
+      const ks = (cfg.kingsoftDocs ?? {}) as Record<string, string | undefined>
       setFeishuReady(!!f.appId && !!f.appSecret)
+      setDocReady({
+        feishu: !!f.appId && !!f.appSecret,
+        tencent: !!(tc.clientId && tc.accessToken && tc.openId),
+        kingsoft: !!(ks.appId && ks.appSecret)
+      })
+      // 报告服务器（设置 → 服务器配置）+ 上次导出目标选择（服务器已配置才允许回显 server）
+      const rs = (cfg.reportServer ?? {}) as Record<string, string | undefined>
+      const rsReady = !!(rs.baseUrl ?? '').trim()
+      setServerReady(rsReady)
+      setExportDest((cfg['reportExportDest'] as string | undefined) === 'server' && rsReady ? 'server' : 'local')
     })
   }, [])
 
@@ -586,7 +692,10 @@ export default function ProductExportReport() {
   .rep-header h1 { font-size:22px; font-weight:700; }
   .meta { color:var(--text-2); font-size:13px; margin-top:8px; line-height:1.7; }
   .stats { display:flex; gap:16px; margin:16px 0 24px; }
-  .stat { flex:1; background:var(--card-bg); border:1px solid var(--border); border-radius:var(--radius); padding:16px; text-align:center; box-shadow:var(--shadow-card); }
+  /* 统计卡为可点击按钮：点击切换画板标注显隐（active 高亮当前过滤态） */
+  .stat { flex:1; background:var(--card-bg); border:1px solid var(--border); border-radius:var(--radius); padding:16px; text-align:center; box-shadow:var(--shadow-card); cursor:pointer; font-family:inherit; transition:border-color .15s ease, background .15s ease; }
+  .stat:hover { border-color:#c7d2fe; }
+  .stat.active { border-color:var(--primary); background:var(--primary-soft); }
   .stat .num { font-size:26px; font-weight:700; }
   .stat .lbl { font-size:12px; color:var(--text-2); margin-top:4px; }
   .canvas-card { background:var(--card-bg); border:1px solid var(--border); border-radius:var(--radius); overflow:hidden; margin-bottom:20px; box-shadow:var(--shadow-card); position:relative; }
@@ -601,7 +710,6 @@ export default function ProductExportReport() {
   .zoom-bar button { min-width:24px; height:24px; border:none; background:transparent; border-radius:999px; font-size:14px; font-weight:700; color:var(--text); cursor:pointer; padding:0 6px; }
   .zoom-bar button:hover { background:var(--surface-sunken); }
   .zoom-bar .zoom-val { min-width:42px; text-align:center; font-size:12px; font-weight:600; color:var(--text-2); }
-  .zoom-bar .z-reset { font-size:11px; font-weight:600; color:var(--text-2); }
   .rep-stage.zoomed { cursor:grab; }
   .rep-stage.dragging { cursor:grabbing; }
   .rep-svg { position:absolute; inset:0; width:100%; height:100%; z-index:1; overflow:visible; pointer-events:none; }
@@ -624,26 +732,29 @@ export default function ProductExportReport() {
   .mk-hit-l { top:-8px; bottom:-8px; left:-8px; width:16px; }
   .mk-hit-r { top:-8px; bottom:-8px; right:-8px; width:16px; }
   .mk-box .mk-num { pointer-events:auto; }
-  .mk-num { position:absolute; top:-11px; left:-11px; min-width:20px; height:20px; padding:0 4px; border-radius:999px; background:var(--mk-c); color:var(--mk-ink,#fff); font-size:11px; font-weight:700; display:flex; align-items:center; justify-content:center; box-shadow:0 0 0 2px #fff; }
-  .mk-pin { width:22px; height:22px; border-radius:50%; background:var(--mk-c); transform:translate(-50%,-50%); display:flex; align-items:center; justify-content:center; box-shadow:0 0 0 2px #fff, 0 2px 6px rgba(0,0,0,.25); }
+  .mk-num { position:absolute; top:-11px; left:-11px; min-width:20px; height:20px; padding:0 4px; border-radius:999px; background:var(--mk-c); color:var(--mk-ink,#fff); font-size:11px; font-weight:700; display:flex; align-items:center; justify-content:center; box-shadow:0 0 0 2px var(--mk-ink,#fff); }
+  /* 序号后的状态角标：已修复加对号、无法修复加叉号（跟随数字流内嵌展示） */
+  .mk-num .mk-st { font-size:9px; font-weight:700; margin-left:1px; }
+  .mk-pin { width:22px; height:22px; border-radius:50%; background:var(--mk-c); transform:translate(-50%,-50%); display:flex; align-items:center; justify-content:center; box-shadow:0 0 0 2px var(--mk-ink,#fff), 0 2px 6px rgba(0,0,0,.25); }
   .mk-pin .mk-num { position:static; box-shadow:none; background:transparent; }
-  .mk-label { transform:translateY(-50%); background:rgba(255,255,255,.96); border:1.5px solid var(--mk-c); color:var(--mk-lbl,var(--mk-c)); border-radius:999px; padding:2px 12px 2px 2px; font-size:12px; font-weight:600; max-width:280px; width:max-content; display:flex; align-items:center; gap:8px; }
-  .mk-label .mk-num { position:static; flex-shrink:0; }
+  .mk-label { transform:translateY(-50%); background:rgba(255,255,255,.96); border:1.5px solid var(--mk-lbl,var(--mk-c)); color:var(--mk-lbl,var(--mk-c)); border-radius:999px; padding:2px 12px 2px 2px; font-size:12px; font-weight:600; max-width:280px; width:max-content; display:flex; align-items:center; gap:8px; }
+  .mk-label .mk-num { position:relative; z-index:2; flex-shrink:0; top:auto; left:auto; }
   /* 描述支持换行（编辑器为多行输入）：pre-line 保留 \n，长句按 max-width 自动折行 */
   .mk-label .mk-text { white-space:pre-line; line-height:1.45; overflow-wrap:anywhere; }
-  .mk-pick { display:flex; align-items:center; gap:8px; transform:translate(-8px,-50%); background:rgba(255,255,255,.96); border:1.5px solid var(--mk-c); border-radius:999px; padding:2px 12px 2px 4px; font-size:12px; font-weight:600; color:#1f2733; max-width:190px; width:max-content; }
-  .mk-pick .mk-num { position:static; flex-shrink:0; }
-  .mk-pick-chip { width:16px; height:16px; border-radius:50%; flex-shrink:0; box-shadow:0 0 0 1.5px #fff, 0 1px 3px rgba(0,0,0,.2); }
+  .mk-pick { display:flex; align-items:center; gap:8px; transform:translate(5px,-50%); background:rgba(255,255,255,.96); border:1.5px solid var(--mk-lbl,var(--mk-c)); border-radius:999px; padding:2px 12px 2px 4px; font-size:12px; font-weight:600; color:#1f2733; max-width:190px; width:max-content; z-index:0; }
+  .mk-pick .mk-num { position:relative; z-index:2; flex-shrink:0; top:auto; left:auto; }
+  .mk-pick-chip { width:16px; height:16px; border-radius:50%; flex-shrink:0; box-shadow:0 0 0 1.5px #fff, 0 0 0 2.5px rgba(31,39,51,.16), 0 1px 3px rgba(0,0,0,.2); }
   .mk-pick-text { line-height:1.35; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  /* 贴边翻转避让后的位置指引：胶囊右缘外侧小三角指向标记点，保证点位直观 */
-  .mk-label.flip::after, .mk-pick.flip::after { content:''; position:absolute; left:100%; top:50%; margin-top:-5px; border:5px solid transparent; border-left-color:var(--mk-c); }
-  /* 常驻点位箭头：胶囊左端外侧小三角指向标记点（贴右缘翻转时由右端 .flip::after 接管） */
-  .mk-label::before, .mk-pick::before { content:''; position:absolute; right:100%; top:50%; margin-top:-5px; border:5px solid transparent; border-right-color:var(--mk-c); }
-  .mk-label.flip::before, .mk-pick.flip::before { content:none; }
+  /* 吸色气泡尖角：旋转 45° 的白底方块嵌在胶囊上层（经典聊天气泡尾巴）——方块左侧两条彩边即尾巴轮廓，白底盖断连接段胶囊边框，两条彩边恰好终止在胶囊圆弧上、浑然一体；贴右缘翻转时移到右端转 225° 朝右 */
+  .mk-pick-tip { position:absolute; left:-4px; top:50%; width:11.5px; height:11.5px; transform:translateY(-50%) rotate(45deg); background:#fff; border-left:1.5px solid var(--mk-lbl,var(--mk-c)); border-bottom:1.5px solid var(--mk-lbl,var(--mk-c)); z-index:1; }
+  .mk-pick.flip .mk-pick-tip { left:auto; right:-4px; transform:translateY(-50%) rotate(225deg); }
+  /* 文字标注气泡尾巴：与吸色胶囊同款 45° 白底方块（左侧两条彩边即尾巴轮廓，白底盖断胶囊边框融合），尖端落在标注点上 */
+  .mk-label-tip { position:absolute; left:-4px; top:50%; width:11.5px; height:11.5px; transform:translateY(-50%) rotate(45deg); background:#fff; border-left:1.5px solid var(--mk-lbl,var(--mk-c)); border-bottom:1.5px solid var(--mk-lbl,var(--mk-c)); z-index:1; }
+  .mk-label.flip .mk-label-tip { left:auto; right:-4px; transform:translateY(-50%) rotate(225deg); }
   .rep-arrow { stroke:var(--mk-c); stroke-width:2.5; fill:none; }
   .rep-arrow-head { fill:var(--mk-c); }
   .rep-measure { stroke:var(--mk-c); stroke-width:2; fill:none; }
-  .rep-measure-label { fill:var(--mk-c); font-size:12.5px; font-weight:700; dominant-baseline:central; paint-order:stroke; stroke:#fff; stroke-width:4px; }
+  .rep-measure-label { fill:var(--mk-t,var(--mk-c)); font-size:12.5px; font-weight:700; dominant-baseline:central; paint-order:stroke; stroke:#fff; stroke-width:4px; }
   .mk-measure { position:absolute; transform:translate(-50%,-50%); }
   .mk-mh .mk-num { top:6px; left:0; transform:translate(-50%,0); position:absolute; }
   .mk-mv .mk-num { top:0; left:-6px; transform:translate(-100%,-50%); position:absolute; }
@@ -674,6 +785,10 @@ export default function ProductExportReport() {
   .ip-legend .lg { font-size:12px; font-weight:600; padding:2px 10px; border-radius:999px; }
   .ip-legend .lg.pending { background:var(--primary-soft); color:var(--primary); }
   .ip-legend .lg.fixed { background:var(--success-soft); color:var(--success-text); }
+  /* 图例按严重度统计：严重/一般/建议（沿用严重度标签配色） */
+  .ip-legend .lg.lg-sev-major { background:var(--danger-soft); color:var(--anno-major); }
+  .ip-legend .lg.lg-sev-minor { background:var(--warning-soft); color:var(--anno-minor-text); }
+  .ip-legend .lg.lg-sev-suggestion { background:var(--fill); color:var(--anno-suggestion); }
   .ip-list { flex:1; overflow-y:auto; padding:10px; }
   /* 问题清单按页面分组：组头可点击折叠/展开该页全部条目 */
   .ip-group { margin-bottom:14px; }
@@ -717,6 +832,14 @@ export default function ProductExportReport() {
   .att-view.show { display:flex; }
   .att-view img { max-width:92vw; max-height:90vh; border-radius:8px; box-shadow:0 12px 48px rgba(0,0,0,.5); display:block; transition:transform .12s ease; }
   .att-view .att-caption { position:absolute; bottom:24px; left:50%; transform:translateX(-50%); color:#fff; font-size:12px; background:rgba(0,0,0,.5); padding:5px 14px; border-radius:999px; max-width:80vw; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  /* 附件大图左右翻页：同一问题的多张附件时显示两侧箭头与右上角序号（键盘 ←/→ 同效） */
+  .att-nav { position:fixed; top:50%; transform:translateY(-50%); width:44px; height:44px; border-radius:50%; border:none; background:rgba(255,255,255,.14); color:#fff; font-size:26px; line-height:1; display:none; align-items:center; justify-content:center; cursor:pointer; user-select:none; }
+  .att-view.has-multi .att-nav { display:flex; }
+  .att-nav:hover { background:rgba(255,255,255,.26); }
+  .att-nav.prev { left:28px; }
+  .att-nav.next { right:28px; }
+  #att-count { position:fixed; top:20px; right:28px; color:rgba(255,255,255,.9); font-size:13px; font-weight:600; display:none; }
+  .att-view.has-multi #att-count { display:block; }
   .ii-actions { display:flex; gap:8px; margin-top:10px; }
   .st-btn { flex:1; border:1px solid var(--border); background:var(--card-bg); color:var(--text-2); border-radius:8px; padding:7px 0; font-size:12px; font-weight:600; cursor:pointer; }
   .st-btn:hover { border-color:var(--text-3); }
@@ -743,7 +866,7 @@ export default function ProductExportReport() {
   .detail-popup { position:fixed; z-index:21; background:#fff; border:1px solid var(--border); border-radius:12px; box-shadow:0 12px 40px rgba(16,24,40,.16); padding:18px 20px; min-width:260px; max-width:340px; pointer-events:auto; }
   .detail-popup:empty { display:none; }
   .dp-head { display:flex; align-items:center; gap:8px; margin-bottom:14px; }
-  .dp-no { width:22px; height:22px; border-radius:50%; font-size:11px; font-weight:700; display:flex; align-items:center; justify-content:center; flex-shrink:0; }
+  .dp-no { width:22px; height:22px; border-radius:50%; font-size:11px; font-weight:700; display:flex; align-items:center; justify-content:center; flex-shrink:0; box-shadow:0 0 0 1px rgba(16,24,40,.10); }
   .dp-desc { font-size:13px; line-height:1.55; word-break:break-all; flex:1; min-width:0; }
   .dp-meta { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
   .dp-extra { display:flex; align-items:center; gap:8px; margin-bottom:12px; font-size:12px; padding-top:10px; border-top:1px dashed var(--border); }
@@ -760,6 +883,10 @@ export default function ProductExportReport() {
   .sidebar-nav { position:fixed; left:0; top:0; bottom:0; width:160px; background:var(--card-bg); border-right:1px solid var(--border); overflow-y:auto; padding:16px 8px; z-index:10; }
   .sidebar-item { display:flex; flex-direction:column; align-items:center; gap:6px; padding:10px 4px; text-decoration:none; color:var(--text-2); border-radius:var(--radius-sm); transition:background .15s ease; }
   .sidebar-item:hover { background:var(--fill); }
+  /* 当前定位页：缩略图导航高亮主色 */
+  .sidebar-item.active { background:var(--primary-soft); }
+  .sidebar-item.active .sidebar-thumb { border-color:var(--primary); box-shadow:0 0 0 2px var(--primary-soft); }
+  .sidebar-item.active .sidebar-page-name { color:var(--primary); font-weight:700; }
   .sidebar-thumb { width:100%; aspect-ratio:16/10; border-radius:6px; background-size:cover; background-position:center; background-color:var(--surface-sunken); border:1px solid var(--border); }
   .sidebar-page-name { font-size:11px; text-align:center; line-height:1.3; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; width:100%; }
   footer { margin-top:32px; color:var(--text-3); font-size:12px; text-align:center; }
@@ -793,7 +920,7 @@ ${buildIssuePanel(allIssues)}
 
 <div class="detail-popup-mask" id="detail-mask"></div>
 <div class="detail-popup" id="detail-popup"></div>
-<div class="att-view" id="att-view"><img id="att-view-img" alt=""/><div class="att-caption" id="att-caption"></div></div>
+<div class="att-view" id="att-view"><img id="att-view-img" alt=""/><button class="att-nav prev" onclick="event.stopPropagation();stepAttach(-1)">‹</button><button class="att-nav next" onclick="event.stopPropagation();stepAttach(1)">›</button><span id="att-count"></span><div class="att-caption" id="att-caption"></div></div>
 
 <script id="report-state" type="application/json">{}</script>
 
@@ -846,12 +973,40 @@ function drawColor(i) {
   return sev[i.severity] || '#2563eb';
 }
 
-// 回复状态 → DOM 同步：清单条目状态/按钮/回复文本 + 画布标记颜色
+// 条目有效状态（回复状态优先，回退导出时状态）
+function effStatus(i) {
+  var st = REPORT_STATE[i.id] || {};
+  return st.status || i.status || 'pending';
+}
+
+// 顶部统计卡点击过滤：'all' 显示全部，否则只显示对应状态的标注
+var curStatFilter = 'all';
+function statVisible(i) {
+  return curStatFilter === 'all' || effStatus(i) === curStatFilter;
+}
+// 应用显隐过滤：同步画板标记（.mk）与箭头层 SVG 元素（均带 data-id）
+function applyStatFilter() {
+  DATA.forEach(function (i) {
+    var disp = statVisible(i) ? '' : 'none';
+    document.querySelectorAll('.mk[data-id="' + i.id + '"]').forEach(function (el) { el.style.display = disp; });
+    document.querySelectorAll('.arrow-layer [data-id="' + i.id + '"]').forEach(function (el) { el.style.display = disp; });
+  });
+}
+// 统计卡点击：切换过滤态并高亮当前卡片
+document.querySelectorAll('.stat-btn').forEach(function (b) {
+  b.addEventListener('click', function () {
+    curStatFilter = b.getAttribute('data-stat') || 'all';
+    document.querySelectorAll('.stat-btn').forEach(function (x) { x.classList.toggle('active', x === b); });
+    applyStatFilter();
+  });
+});
+
+// 回复状态 → DOM 同步：清单条目状态/按钮/回复文本 + 画布标记颜色/序号状态角标 + 顶部统计卡数字 + 清单严重度图例
 function applyStateToDom() {
   var fixed = 0, blocked = 0;
   DATA.forEach(function (i) {
     var st = REPORT_STATE[i.id] || {};
-    var status = st.status || i.status || 'pending';
+    var status = effStatus(i);
     if (status === 'fixed') fixed++;
     if (status === 'blocked') blocked++;
     var item = document.querySelector('.issue-item[data-id="' + i.id + '"]');
@@ -880,13 +1035,36 @@ function applyStateToDom() {
       } else {
         el.style.removeProperty('--mk-lbl');
       }
+      // 序号状态角标：已修复加对号、无法修复加叉号（切回待修复时移除，仅保留数字）
+      el.querySelectorAll('.mk-num').forEach(function (n) {
+        n.textContent = i.no;
+        if (status === 'fixed' || status === 'blocked') {
+          var mark = document.createElement('span');
+          mark.className = 'mk-st';
+          mark.textContent = status === 'fixed' ? '✓' : '✗';
+          n.appendChild(mark);
+        }
+      });
     });
+  });
+  // 顶部统计卡：按最新回复状态刷新数字
+  var counts = { all: DATA.length, pending: DATA.length - fixed - blocked, fixed: fixed, blocked: blocked };
+  ['all', 'pending', 'fixed', 'blocked'].forEach(function (k) {
+    var el = document.getElementById('stat-' + k);
+    if (el) el.textContent = counts[k];
   });
   var cnt = document.getElementById('ip-count');
   // 计数跟随分类筛选：选中分类时只计该分类条目（curCat 由下方筛选脚本维护）
   if (cnt) cnt.textContent = '（' + (curCat ? DATA.filter(function (d) { return (d.category || 'spacing') === curCat; }).length : DATA.length) + '）';
+  // 清单图例：按严重度统计（严重/一般/建议）
   var lg = document.getElementById('ip-legend');
-  if (lg) lg.innerHTML = '<span class="lg pending">待修复 ' + (DATA.length - fixed - blocked) + '</span><span class="lg fixed">已修复 ' + fixed + '</span><span class="lg blocked" style="background:var(--danger-soft);color:var(--anno-major)">无法修复 ' + blocked + '</span>';
+  if (lg) {
+    var mc = 0, nc = 0, sc = 0;
+    DATA.forEach(function (d) { if (d.severity === 'major') mc++; else if (d.severity === 'minor') nc++; else sc++; });
+    lg.innerHTML = '<span class="lg lg-sev-major">严重 ' + mc + '</span><span class="lg lg-sev-minor">一般 ' + nc + '</span><span class="lg lg-sev-suggestion">建议 ' + sc + '</span>';
+  }
+  // 状态变化可能影响当前显隐过滤（如「待修复」视图下把条目标为已修复）：重新应用过滤
+  applyStatFilter();
 }
 
 function setStatus(id, st) {
@@ -965,7 +1143,7 @@ function showPopup(id) {
   if (info.attachments && info.attachments.length > 0) {
     var grid = '';
     for (var ai = 0; ai < info.attachments.length; ai++) {
-      grid += '<img src="' + info.attachments[ai].thumbDataUrl + '" alt="' + esc(info.attachments[ai].fileName) + '" class="ii-att-img" title="' + esc(info.attachments[ai].fileName) + '" onclick="openAttach(this.src,this.title)"/>';
+      grid += '<img src="' + info.attachments[ai].thumbDataUrl + '" alt="' + esc(info.attachments[ai].fileName) + '" class="ii-att-img" title="' + esc(info.attachments[ai].fileName) + '"/>';
     }
     attsHtml = '<div class="ii-atts"><span class="ii-extra-lbl">截图附件</span><div class="ii-atts-grid">' + grid + '</div></div>';
   }
@@ -1067,6 +1245,15 @@ function hidePopup() {
   currentPopupId = null;
 }
 
+// 左侧缩略图导航高亮指定页（标注定位 / 点击缩略图共用）
+function setActiveSidebar(key) {
+  var navItem = document.querySelector('.sidebar-item[href="#page-' + key + '"]');
+  if (!navItem) return;
+  document.querySelectorAll('.sidebar-item.active').forEach(function (el) { el.classList.remove('active'); });
+  navItem.classList.add('active');
+  navItem.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
 // 右侧清单 → 聚焦画布标注位置（不展开面板，不滚动清单）
 function locateFromPanel(id) {
   var info = findIssue(id);
@@ -1075,6 +1262,8 @@ function locateFromPanel(id) {
   if (key) {
     var card = document.getElementById('page-' + key);
     if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    // 左侧缩略图导航高亮当前定位页
+    setActiveSidebar(key);
     flashMarker(id, key);
   }
   // 高亮右侧清单条目（闪烁边框提示）
@@ -1110,22 +1299,46 @@ function exportReplyReport() {
 
 function esc(s) { return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 
-// 截图附件大图浮层：清单/弹窗缩略图点击放大 / 点击任意处关闭 / 滚轮缩放（0.2~8 倍）
+// 截图附件大图浮层：清单/弹窗缩略图点击放大 / 点击任意处关闭 / 滚轮缩放（0.2~8 倍）/ 同问题多图 ←→ 翻页
 var attScale = 1;
+var attList = [];
+var attNames = [];
+var attIdx = 0;
 function applyAttScale() {
   var img = document.getElementById('att-view-img');
   if (img) img.style.transform = 'scale(' + attScale + ')';
 }
+function showAtt() {
+  var img = document.getElementById('att-view-img');
+  img.src = attList[attIdx] || '';
+  img.style.transform = 'none';
+  var view = document.getElementById('att-view');
+  view.classList.add('show');
+  view.classList.toggle('has-multi', attList.length > 1);
+  var cap = attNames[attIdx] || '';
+  document.getElementById('att-caption').textContent = attList.length > 1 ? cap + ' · ' + (attIdx + 1) + '/' + attList.length : cap;
+  document.getElementById('att-count').textContent = attList.length > 1 ? (attIdx + 1) + '/' + attList.length : '';
+}
 function openAttach(src, name) {
   attScale = 1;
-  var img = document.getElementById('att-view-img');
-  img.src = src || '';
-  img.style.transform = 'none';
-  document.getElementById('att-caption').textContent = name || '';
-  document.getElementById('att-view').classList.add('show');
+  // 调用方未预置翻页列表时按单张处理
+  if (!attList.length) {
+    attList = [src || ''];
+    attNames = [name || ''];
+    attIdx = 0;
+  }
+  showAtt();
+}
+function stepAttach(dir) {
+  if (attList.length < 2) return;
+  attIdx = (attIdx + dir + attList.length) % attList.length;
+  attScale = 1;
+  showAtt();
 }
 function closeAttach() {
   attScale = 1;
+  attList = [];
+  attNames = [];
   var img = document.getElementById('att-view-img');
   img.style.transform = 'none';
   img.src = '';
@@ -1138,6 +1351,13 @@ document.getElementById('att-view').addEventListener('wheel', function (ev) {
   attScale = Math.min(8, Math.max(0.2, attScale + (ev.deltaY < 0 ? 0.2 : -0.2)));
   applyAttScale();
 }, { passive: false });
+// 大图浮层内 ←/→ 键翻页（仅浮层打开时生效）
+document.addEventListener('keydown', function (ev) {
+  var view = document.getElementById('att-view');
+  if (!view || !view.classList.contains('show')) return;
+  if (ev.key === 'ArrowLeft') stepAttach(-1);
+  else if (ev.key === 'ArrowRight') stepAttach(1);
+});
 
 function inkFor(hex) {
   var h = hex.replace('#', '');
@@ -1162,6 +1382,13 @@ function drawArrows(key) {
     if (i.shape !== 'arrow' && i.shape !== 'measure') return;
     var stq = REPORT_STATE[i.id] || {};
     var c = stq.status === 'fixed' ? FIXED_C : (stq.status === 'blocked' ? BLOCKED_C : (i.color || ''));
+    // 所有元素统一带 data-id（供点击弹窗与顶部统计卡显隐过滤定位），重绘时保持当前过滤态
+    var vis = statVisible(i);
+    var put = function (el) {
+      el.setAttribute('data-id', i.id);
+      if (!vis) el.style.display = 'none';
+      svg.appendChild(el);
+    };
     var x1 = i.x * rect.width, y1 = i.y * rect.height;
     var x2 = (i.x + i.width) * rect.width, y2 = (i.y + i.height) * rect.height;
     var cls = 'sev-' + i.severity;
@@ -1170,7 +1397,7 @@ function drawArrows(key) {
       mline.setAttribute('x1', x1); mline.setAttribute('y1', y1);
       mline.setAttribute('x2', x2); mline.setAttribute('y2', y2);
       mline.setAttribute('class', 'rep-measure ' + cls);
-      svg.appendChild(mline);
+      put(mline);
       var mdx = x2 - x1, mdy = y2 - y1;
       var mlen = Math.hypot(mdx, mdy) || 1;
       var mnx = -mdy / mlen, mny = mdx / mlen;
@@ -1180,7 +1407,7 @@ function drawArrows(key) {
         tick.setAttribute('x2', p[0] + mnx * 6); tick.setAttribute('y2', p[1] + mny * 6);
         tick.setAttribute('class', 'rep-measure ' + cls);
         if (c) tick.style.setProperty('--mk-c', c);
-        svg.appendChild(tick);
+        put(tick);
       });
       var vertical = Math.abs(i.width) < Math.abs(i.height);
       var label = document.createElementNS(ns, 'text');
@@ -1189,23 +1416,25 @@ function drawArrows(key) {
       label.setAttribute('dy', vertical ? 0 : -9);
       label.setAttribute('text-anchor', vertical ? 'start' : 'middle');
       label.setAttribute('class', 'rep-measure-label ' + cls);
-      if (c) label.style.setProperty('--mk-c', c);
+      // 测量文字落在白色晕圈上：浅色标注（如白色）时切深色保证可读；深/中色保持标注色（避免白字融进白晕圈）
+      if (c) {
+        label.style.setProperty('--mk-c', c);
+        if (inkFor(c) === '#334155') label.style.setProperty('--mk-t', '#334155');
+      }
       label.textContent = i.measureValue || (Math.round(Math.hypot(i.width * rect.width, i.height * rect.height)) + 'px');
-      label.setAttribute('data-id', i.id);
-      svg.appendChild(label);
+      put(label);
       var mhit = document.createElementNS(ns, 'line');
       mhit.setAttribute('x1', x1); mhit.setAttribute('y1', y1);
       mhit.setAttribute('x2', x2); mhit.setAttribute('y2', y2);
       mhit.setAttribute('class', 'rep-measure-hit');
-      mhit.setAttribute('data-id', i.id);
-      svg.appendChild(mhit);
+      put(mhit);
       if (c) mline.style.setProperty('--mk-c', c); else mline.style.removeProperty('--mk-c');
     } else {
       var line = document.createElementNS(ns, 'line');
       line.setAttribute('x1', x1); line.setAttribute('y1', y1);
       line.setAttribute('x2', x2); line.setAttribute('y2', y2);
       line.setAttribute('class', 'rep-arrow ' + cls);
-      svg.appendChild(line);
+      put(line);
       var ang = Math.atan2(y2 - y1, x2 - x1);
       var headLen = 13;
       var poly = document.createElementNS(ns, 'polygon');
@@ -1214,13 +1443,12 @@ function drawArrows(key) {
         (x2 - headLen * Math.cos(ang - 0.42)) + ',' + (y2 - headLen * Math.sin(ang - 0.42)) + ' ' +
         (x2 - headLen * Math.cos(ang + 0.42)) + ',' + (y2 - headLen * Math.sin(ang + 0.42)));
       poly.setAttribute('class', 'rep-arrow-head ' + cls);
-      svg.appendChild(poly);
+      put(poly);
       var hit = document.createElementNS(ns, 'line');
       hit.setAttribute('x1', x1); hit.setAttribute('y1', y1);
       hit.setAttribute('x2', x2); hit.setAttribute('y2', y2);
       hit.setAttribute('class', 'rep-arrow-hit');
-      hit.setAttribute('data-id', i.id);
-      svg.appendChild(hit);
+      put(hit);
       if (c) { line.style.setProperty('--mk-c', c); poly.style.setProperty('--mk-c', c); }
     }
   });
@@ -1242,16 +1470,18 @@ function avoidOverflow(el, layer, shape) {
   if (!box.width) return;
   var flipX = box.left - rect.left + box.width > rect.width - 4;
   if (flipX) el.classList.add('flip'); else el.classList.remove('flip');
-  if (shape === 'picker') {
-    el.style.transform = flipX ? 'translate(calc(-100% + 7px), -50%)' : 'translate(-7px, -50%)';
+  // 文字标注与吸色胶囊同款聊天气泡尾巴：胶囊外移 5px 让尾巴尖端正好落在标注点上；贴右缘翻转到点位左侧时尾巴朝右
+  var tailed = shape === 'picker' || shape === 'text';
+  if (tailed) {
+    el.style.transform = flipX ? 'translate(calc(-100% - 5px), -50%)' : 'translate(5px, -50%)';
   } else {
     el.style.transform = flipX ? 'translate(-100%, -50%)' : 'translate(0, -50%)';
   }
   box = el.getBoundingClientRect();
   if (box.top - rect.top < 0) {
-    el.style.transform = shape === 'picker' ? 'translate(-7px, 0)' : (flipX ? 'translate(-100%, 0)' : 'translate(0, 0)');
+    el.style.transform = tailed ? (flipX ? 'translate(calc(-100% - 5px), 0)' : 'translate(5px, 0)') : (flipX ? 'translate(-100%, 0)' : 'translate(0, 0)');
   } else if (box.bottom - rect.top > rect.height) {
-    el.style.transform = shape === 'picker' ? 'translate(-7px, -100%)' : (flipX ? 'translate(-100%, -100%)' : 'translate(0, -100%)');
+    el.style.transform = tailed ? (flipX ? 'translate(calc(-100% - 5px), -100%)' : 'translate(5px, -100%)') : (flipX ? 'translate(-100%, -100%)' : 'translate(0, -100%)');
   }
 }
 
@@ -1306,7 +1536,6 @@ document.querySelectorAll('.zoom-bar').forEach(function (bar) {
     var act = b.getAttribute('data-zoom');
     if (act === 'in') setZoom(key, cur + 0.25);
     else if (act === 'out') setZoom(key, cur - 0.25);
-    else setZoom(key, 1);
   });
 });
 // 放大后拖拽平移：按住画布拖动滚动容器；拖拽超过阈值时抑制本次 click（避免误触标注弹窗）
@@ -1391,6 +1620,20 @@ document.querySelectorAll('.arrow-layer').forEach(function (svg) {
 // 弹窗遮罩点击关闭
 document.getElementById('detail-mask').addEventListener('click', hidePopup);
 
+// 详情弹窗内：附件缩略图点击放大（同问题多张附件构成翻页序列）
+var popupEl = document.getElementById('detail-popup');
+if (popupEl) {
+  popupEl.addEventListener('click', function (ev) {
+    var attImg = ev.target.closest ? ev.target.closest('.ii-att-img') : null;
+    if (!attImg) return;
+    var attImgs = Array.prototype.slice.call(popupEl.querySelectorAll('.ii-att-img'));
+    attList = attImgs.map(function (m) { return m.getAttribute('src') || ''; });
+    attNames = attImgs.map(function (m) { return m.getAttribute('title') || m.getAttribute('alt') || ''; });
+    attIdx = Math.max(0, attImgs.indexOf(attImg));
+    openAttach(attList[attIdx], attNames[attIdx]);
+  });
+}
+
 // 右侧清单交互：状态切换 / 展开条目 / 聚焦画布标注（事件委托）
 var ipList = document.getElementById('ip-list');
 if (ipList) {
@@ -1401,11 +1644,16 @@ if (ipList) {
       setStatus(btn.closest('.issue-item').getAttribute('data-id'), btn.getAttribute('data-st'));
       return;
     }
-    // 截图附件缩略图 → 放大查看（不触发收起/定位）
+    // 截图附件缩略图 → 放大查看（不触发收起/定位）；同一问题条目内的多张附件构成翻页序列
     var attImg = ev.target.closest ? ev.target.closest('.ii-att-img') : null;
     if (attImg) {
       ev.stopPropagation();
-      openAttach(attImg.getAttribute('src'), attImg.getAttribute('title') || attImg.getAttribute('alt') || '');
+      var holder = attImg.closest('.issue-item') || attImg.parentNode;
+      var attImgs = holder ? Array.prototype.slice.call(holder.querySelectorAll('.ii-att-img')) : [attImg];
+      attList = attImgs.map(function (m) { return m.getAttribute('src') || ''; });
+      attNames = attImgs.map(function (m) { return m.getAttribute('title') || m.getAttribute('alt') || ''; });
+      attIdx = Math.max(0, attImgs.indexOf(attImg));
+      openAttach(attList[attIdx], attNames[attIdx]);
       return;
     }
     // 回复保存按钮 → 持久化 + 「已保存 ✓」反馈 + 折叠卡片
@@ -1461,9 +1709,12 @@ document.querySelectorAll('.ip-group-head').forEach(function (h) {
   });
 });
 
-// 点击左侧导航缩略图：右侧清单自动展开当前页面的分组并滚动到该分组
+// 点击左侧导航缩略图：右侧清单自动展开当前页面的分组并滚动到该分组；缩略图同步高亮当前页
 document.querySelectorAll('.sidebar-item').forEach(function (a) {
   a.addEventListener('click', function () {
+    var href = a.getAttribute('href') || '';
+    var key = href.replace('#page-', '');
+    if (key !== href) setActiveSidebar(key);
     var nameEl = a.querySelector('.sidebar-page-name');
     if (!nameEl) return;
     var name = nameEl.textContent;
@@ -1501,19 +1752,93 @@ document.addEventListener('keydown', function (ev) {
     if (!res.ok) setResultMsg({ type: 'error', text: res.message })
   }
 
+  /** 一体式下拉选择导出目标：记忆选择并立即按所选目标导出 */
+  const chooseDest = async (d: 'local' | 'server') => {
+    setDestMenuOpen(false)
+    setExportDest(d)
+    void window.electronAPI.setConfig('reportExportDest', d)
+    await handleExport(d)
+  }
+
+  /** 删除导出记录：服务器类型同步删除服务器上的文件（失败仅提示，本地记录仍删除）；其余软删进回收站 */
+  const handleDeleteReport = async (record: ReportRecord) => {
+    const isServer = record.type === 'server' && !!record.url
+    if (
+      !(await confirmDialog({
+        message: isServer ? t('page.confirmDeleteServerRecord') : t('page.confirmDeleteRecord', { defaultValue: '确认删除该导出记录？' }),
+        tone: 'danger'
+      }))
+    ) {
+      return
+    }
+    if (record.type === 'feishu') {
+      // 飞书文档记录：同步把对应飞书文档移入飞书回收站；失败仅提示（本地记录仍删除，避免记录残留无法清理）
+      if (
+        !(await confirmDialog({
+          message: record.url ? t('page.confirmDeleteFeishuRecord') : t('page.confirmDeleteRecord', { defaultValue: '确认删除该导出记录？' }),
+          tone: 'danger'
+        }))
+      ) {
+        return
+      }
+      if (record.url) {
+        const res = await window.electronAPI.feishuDeleteDoc(record.url)
+        if (!res.ok) {
+          setResultMsg({ type: 'error', text: t('msg.feishuDeleteFailed', { msg: res.message }) })
+        }
+      }
+      await softDeleteReports([record.id], 'product')
+      return
+    }
+    if (isServer) {
+      const res = await window.electronAPI.reportServerDelete(record.url!)
+      if (!res.ok) {
+        setResultMsg({ type: 'error', text: t('msg.serverDeleteFailed', { msg: res.message }) })
+      }
+    }
+    await softDeleteReports([record.id], 'product')
+  }
+
   /** 打开在线文档链接 */
   const handleOpenUrl = (url: string) => {
     window.open(url, '_blank')
   }
 
-  /** 执行导出 */
-  const handleExport = async () => {
+  /** 执行导出（dest 不传时用当前默认目标 exportDest） */
+  const handleExport = async (dest?: 'local' | 'server') => {
     setExporting(true)
     setResultMsg(null)
     try {
       const html = await generateReportHTML()
       const now = new Date()
       const name = `产品标注报告_${reportName}_${now.toISOString().slice(0, 10)}_${now.toTimeString().slice(0, 8)}.html`
+      // 上传到报告服务器：HTML 打包 zip（主进程处理），不落本地文件，历史记录保存回访链接
+      if ((dest ?? exportDest) === 'server') {
+        const res = await window.electronAPI.reportServerUpload({ html, fileName: name })
+        if (res && res.ok) {
+          await db.reportRecords
+            .add({
+              id: uiGenId(),
+              pageId: setId ?? '',
+              projectId: projectId!,
+              type: 'server',
+              name,
+              url: res.url,
+              total: totalAnnotations,
+              createdAt: Date.now(),
+            })
+            .catch(() => undefined)
+          setResultMsg({
+            type: 'ok',
+            text: res.url
+              ? t('msg.uploadedToServerLink', { url: res.url })
+              : t('msg.uploadedToServer', { name: name.replace(/\.html$/i, '.zip') })
+          })
+        } else {
+          setResultMsg({ type: 'error', text: t('msg.uploadFailed', { msg: res?.message || t('msg.unknownError') }) })
+        }
+        return
+      }
       const res = await window.electronAPI.exportReport(html, name)
       if (res && res.ok && res.path) {
         await db.reportRecords
@@ -1638,7 +1963,9 @@ document.addEventListener('keydown', function (ev) {
 
   /** 生成文档：按所选目标分流（飞书 / 腾讯 / 金山） */
   const handleCreateDoc = async () => {
-    if (docTarget === 'feishu') {
+    const target = activeTarget
+    if (!target) return
+    if (target.key === 'feishu') {
       if (!feishuReady) {
         setResultMsg({ type: 'warn', text: t('msg.feishuConfigNeeded') })
         return
@@ -1646,7 +1973,7 @@ document.addEventListener('keydown', function (ev) {
       await doFeishu()
       return
     }
-    if (docTarget === 'tencent') {
+    if (target.key === 'tencent') {
       await doTencent()
       return
     }
@@ -1710,10 +2037,20 @@ document.addEventListener('keydown', function (ev) {
   /** 类型标签映射 */
   const typeLabel: Record<string, string> = useMemo(() => ({
     html: t('type.html'),
+    server: t('type.server'),
     feishu: t('type.feishu'),
     tencent: t('type.tencent'),
     kingsoft: t('type.kingsoft'),
   }), [t])
+
+  /** 类型标签配色：本地=灰、在线=绿、飞书=蓝、腾讯=青、金山=橙（见 global.css .badge-*） */
+  const typeBadgeClass: Record<string, string> = {
+    html: 'badge-local',
+    server: 'badge-online',
+    feishu: 'badge-feishu',
+    tencent: 'badge-tencent',
+    kingsoft: 'badge-kingsoft',
+  }
 
   return (
     <div className="page">
@@ -1730,13 +2067,13 @@ document.addEventListener('keydown', function (ev) {
       </div>
 
       <div className="card export-card" style={{ position: 'relative' }}>
-        {/* 文档目标选择（飞书 / 腾讯 / 金山）：固定在卡片右上角 */}
+        {/* 文档目标选择（仅显示设置 → 应用授权 中已配置的平台）：固定在卡片右上角 */}
         <div className="segmented export-doc-seg" title={t('page.segTitle')}>
-          {docTargets.map((d) => (
+          {readyTargets.map((d) => (
             <button
               key={d.key}
               type="button"
-              className={`segment-item${docTarget === d.key ? ' active' : ''}`}
+              className={`segment-item${activeTarget?.key === d.key ? ' active' : ''}`}
               onClick={() => setDocTarget(d.key)}
             >
               {d.label}
@@ -1749,28 +2086,73 @@ document.addEventListener('keydown', function (ev) {
           <p><strong>{t('pageCount')}</strong>{allPages?.length ?? 0} {t('pages')}</p>
           <p><strong>{t('totalAnnotations')}</strong>{totalAnnotations}</p>
         </div>
+        {/* 导出目标改为一体式下拉（导出按钮右侧箭头），此处不再单独占一行 */}
         {/* 导出按钮 */}
         <div className="wizard-actions export-actions">
           <div className="export-actions-left">
-            <button className="btn-primary" onClick={handleExport} disabled={exporting || docLoading || !(allPages?.length)}>
-              {exporting ? t('exporting') : t('exportHTML')}
-            </button>
-            <button
-              className="btn-secondary"
-              onClick={handleCreateDoc}
-              disabled={docLoading || exporting || !(allPages?.length)}
-              title={
-                docTarget === 'feishu'
-                  ? feishuReady
-                    ? t('page.feishuReadyTip')
-                    : t('page.feishuNotReadyTip')
-                  : t('page.docReadyTip', {
-                      name: docTargets.find((d) => d.key === docTarget)!.name
-                    })
-              }
-            >
-              {docLoading ? t('creatingDoc') : docTargets.find((d) => d.key === docTarget)!.btn}
-            </button>
+            {/* 一体式下拉导出按钮：主按钮按当前默认目标导出，右侧箭头展开菜单选择「导出到本地 / 上传到服务器」并立即执行 */}
+            <div className="export-split">
+              <button
+                className={`btn-primary${serverReady ? ' export-split-main' : ''}`}
+                onClick={() => handleExport()}
+                disabled={exporting || docLoading || !(allPages?.length)}
+              >
+                {exporting ? t('exporting') : t('exportHTML')}
+              </button>
+              {serverReady && (
+                <>
+                  <button
+                    type="button"
+                    className="btn-primary export-split-caret"
+                    onClick={() => setDestMenuOpen((v) => !v)}
+                    disabled={exporting || docLoading || !(allPages?.length)}
+                    title={t('page.exportDestTip')}
+                    aria-label={t('page.exportDestLabel')}
+                  >
+                    <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                      <path d="m6 9 6 6 6-6" />
+                    </svg>
+                  </button>
+                  {destMenuOpen && (
+                    <>
+                      <div className="export-split-backdrop" onClick={() => setDestMenuOpen(false)} />
+                      <div className="export-split-menu" role="menu">
+                        {(['local', 'server'] as const).map((d) => (
+                          <button
+                            key={d}
+                            type="button"
+                            role="menuitem"
+                            className={`export-split-item${exportDest === d ? ' active' : ''}`}
+                            onClick={() => void chooseDest(d)}
+                          >
+                            <svg className="export-split-check" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                              <path d="M20 6 9 17l-5-5" />
+                            </svg>
+                            <span>{d === 'local' ? t('page.exportDestLocal') : t('page.exportDestServer')}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </>
+              )}
+            </div>
+            {activeTarget && (
+              <button
+                className="btn-secondary"
+                onClick={handleCreateDoc}
+                disabled={docLoading || exporting || !(allPages?.length)}
+                title={
+                  activeTarget.key === 'feishu'
+                    ? feishuReady
+                      ? t('page.feishuReadyTip')
+                      : t('page.feishuNotReadyTip')
+                    : t('page.docReadyTip', { name: activeTarget.name })
+                }
+              >
+                {docLoading ? t('creatingDoc') : activeTarget.btn}
+              </button>
+            )}
           </div>
         </div>
         {resultMsg && <p className={`export-result ${resultMsg.type}`}>{resultMsg.text}</p>}
@@ -1792,7 +2174,7 @@ document.addEventListener('keydown', function (ev) {
                 title={t('page.viewReportTip')}
               >
                 <div className="report-history-main">
-                  <span className="badge badge-primary report-history-type-badge" title={typeLabel[record.type] || record.type}>
+                  <span className={`badge ${typeBadgeClass[record.type] || 'badge-local'} report-history-type-badge`} title={typeLabel[record.type] || record.type}>
                     {typeLabel[record.type] || record.type}
                   </span>
                   <span className="report-history-name">{record.name}</span>
@@ -1825,9 +2207,7 @@ document.addEventListener('keydown', function (ev) {
                     className="report-history-delete"
                     onClick={async (e) => {
                       e.stopPropagation()
-                      if (!(await confirmDialog({ message: t('page.confirmDeleteRecord', { defaultValue: '确认删除该导出记录？' }), tone: 'danger' }))) return
-                      // 软删进回收站：保留期内可还原；HTML 文件保留，彻底删除/过期清理时才移入废纸篓
-                      await softDeleteReports([record.id], 'product')
+                      await handleDeleteReport(record)
                     }}
                     title={t('page.deleteRecordTip')}
                   >

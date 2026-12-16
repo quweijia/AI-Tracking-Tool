@@ -122,6 +122,10 @@ export default function PageGrid({
   const [pagesOpen, setPagesOpen] = useState(true)
   // 页面卡片编辑：点卡片上的编辑 icon 打开弹窗（名称 / 端类型 / Figma 链接 / 开发 URL）
   const [editingPage, setEditingPage] = useState<WalkthroughPage | null>(null)
+  // 页面验收状态筛选：all 全部 / accepted 已验收 / pending 未验收（验收状态由导出报告页「验收通过」写入页面）
+  const [statusFilter, setStatusFilter] = useState<'all' | 'accepted' | 'pending'>('all')
+  const visiblePages =
+    statusFilter === 'all' ? pages : pages.filter((p) => (statusFilter === 'accepted' ? p.accepted : !p.accepted))
 
   // 批量条出现/消失时同步 body 类（「回到顶部」悬浮按钮据此外移到批量条上方）
   useEffect(() => {
@@ -178,7 +182,8 @@ export default function PageGrid({
     onToggleBatch?.()
   }
 
-  const totalCount = folders.length + pages.length
+  // 全选按当前可见集合计（状态筛选下只选中筛选结果；文件夹不受筛选影响）
+  const totalCount = folders.length + visiblePages.length
   const allSelected = totalCount > 0 && selected.size === totalCount
 
   // ===== 拖拽排序 / 拖入文件夹（批量模式下禁用） =====
@@ -381,10 +386,34 @@ export default function PageGrid({
           )}
         </>
       )}
-      <SectionHead title={t('pagesSection')} open={pagesOpen} onToggle={() => setPagesOpen((v) => !v)} />
+      {/* 页面区分节头：标题 + 折叠箭头 + 右侧「全部/已验收/未验收」分类筛选（按页面验收状态过滤卡片） */}
+      <div className="grid-sec-row">
+        <SectionHead title={t('pagesSection')} open={pagesOpen} onToggle={() => setPagesOpen((v) => !v)} />
+        {pages.length > 0 && (
+          <div className="segmented grid-status-filter">
+            {(
+              [
+                { key: 'all', label: t('filterAll'), n: pages.length },
+                { key: 'accepted', label: t('filterAccepted'), n: pages.filter((p) => p.accepted).length },
+                { key: 'pending', label: t('filterPending'), n: pages.filter((p) => !p.accepted).length }
+              ] as const
+            ).map((f) => (
+              <button
+                key={f.key}
+                type="button"
+                className={`segment-item${statusFilter === f.key ? ' active' : ''}`}
+                onClick={() => setStatusFilter(f.key)}
+              >
+                {f.label}
+                <span className="grid-status-count">{f.n}</span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
       {pagesOpen && (
         <div className="page-grid">
-        {pages.map((pg) => (
+        {visiblePages.map((pg) => (
           <Link
             key={pg.id}
             to={`/project/${projectId}/page/${pg.id}`}
@@ -404,7 +433,11 @@ export default function PageGrid({
                 {selected.has(pg.id) ? '✓' : ''}
               </span>
             )}
-            <PageThumb path={pg.designImagePath} />
+            {/* 设计稿缩略图 + 已验收角标（验收通过后展示） */}
+            <div className="page-thumb-wrap">
+              <PageThumb path={pg.designImagePath} />
+              {pg.accepted && <span className="page-accepted-badge">✓ {t('acceptedBadge')}</span>}
+            </div>
             <span className="page-name-row">
               <span className="page-glyph">
                 <PlatformIcon platform={pg.platform} size={13} />
@@ -448,7 +481,7 @@ export default function PageGrid({
               type="checkbox"
               checked={allSelected}
               onChange={(e) =>
-                setSelected(e.target.checked ? new Set([...folders.map((f) => f.id), ...pages.map((p) => p.id)]) : new Set())
+                setSelected(e.target.checked ? new Set([...folders.map((f) => f.id), ...visiblePages.map((p) => p.id)]) : new Set())
               }
             />
             {t('selectAll')}

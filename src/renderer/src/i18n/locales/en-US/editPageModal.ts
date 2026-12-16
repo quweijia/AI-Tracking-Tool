@@ -13,5 +13,6 @@ export default {
   devUrlLabel: 'Dev environment page URL (optional, for auto walkthrough)',
   devUrlPlaceholder: 'e.g. http://localhost:5173/login',
   cancel: 'Cancel',
-  save: 'Save'
+  save: 'Save',
+  deletePage: 'Delete page'
 }

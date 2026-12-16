@@ -197,6 +197,35 @@ const api = {
     }[]
     message: string
   }> => ipcRenderer.invoke('ai:annotate', input),
+  /** 定点 AI 分析：按归一化矩形（0~1，相对原图）裁剪双图区域放大后送模型，仅校验框内内容；
+   *  返回问题坐标已换算回整页归一化（与全图识别同一坐标系） */
+  aiAnnotateRegion: (input: {
+    modelId: string
+    pageName: string
+    platformLabel: string
+    designDataUrl: string
+    shotDataUrl: string
+    skillGuides?: string[]
+    walkOptions?: { specSummary?: string }
+    region: { id: string; note?: string; x: number; y: number; width: number; height: number }
+  }): Promise<{
+    ok: boolean
+    issues?: {
+      targetImage: 'design' | 'screenshot'
+      shape: 'rect' | 'point' | 'text' | 'measure' | 'picker'
+      x: number
+      y: number
+      width: number
+      height: number
+      description: string
+      severity: 'major' | 'minor' | 'suggestion'
+      category: 'spacing' | 'typography' | 'color' | 'style' | 'interaction' | 'compatibility'
+      suggestion?: { current: string; fix: string; properties?: string }
+      level?: 'required' | 'optional'
+      levelReason?: string
+    }[]
+    message: string
+  }> => ipcRenderer.invoke('ai:annotateRegion', input),
   /** AI 识别流式进度（返回取消订阅） */
   onAiProgress: (
     cb: (info: { pageName?: string; elapsedMs: number; chars: number }) => void
@@ -226,6 +255,9 @@ const api = {
     htmlReport?: { name: string; dataUrl: string }
   }): Promise<{ ok: boolean; url?: string; message: string }> =>
     ipcRenderer.invoke('feishu:createReport', payload),
+  /** 删除飞书云文档（传入历史记录链接，主进程提取文档 ID 调 drive/v1/files 移入飞书回收站） */
+  feishuDeleteDoc: (url: string): Promise<{ ok: boolean; message: string }> =>
+    ipcRenderer.invoke('feishu:deleteDoc', url),
   // 腾讯文档 / 金山文档集成
   tencentTest: (): Promise<{ ok: boolean; message: string }> => ipcRenderer.invoke('tencent:test'),
   // 腾讯文档：payload 与飞书一致（报告内容生成 docx 后导入为在线文档）
@@ -250,6 +282,85 @@ const api = {
   kingsoftTest: (): Promise<{ ok: boolean; message: string }> => ipcRenderer.invoke('kingsoft:test'),
   kingsoftCreateReport: (payload: { title: string }): Promise<{ ok: boolean; url?: string; message: string }> =>
     ipcRenderer.invoke('kingsoft:createReport', payload),
+  // 禅道集成（REST API v1：令牌 / 产品与用户列表 / 推送 Bug）
+  zentaoTest: (): Promise<{ ok: boolean; message: string }> => ipcRenderer.invoke('zentao:test'),
+  zentaoGetOptions: (): Promise<{
+    ok: boolean
+    message: string
+    products?: { id: string; name: string }[]
+    users?: { id: string; name: string }[]
+    executions?: { id: string; name: string }[]
+  }> => ipcRenderer.invoke('zentao:options'),
+  zentaoGetModules: (productId: string): Promise<{
+    ok: boolean
+    message: string
+    modules?: { id: string; name: string }[]
+  }> => ipcRenderer.invoke('zentao:getModules', productId),
+  zentaoGetStories: (productId: string): Promise<{
+    ok: boolean
+    message: string
+    stories?: { id: string; name: string }[]
+  }> => ipcRenderer.invoke('zentao:getStories', productId),
+  zentaoPushBug: (payload: {
+    productId: string
+    title: string
+    severity: number
+    pri: number
+    type: string
+    openedBuild: string
+    module?: string
+    story?: string
+    execution?: string
+    assignee: string
+    steps: string
+    /** 富文本重现步骤（HTML，含多行与问题明细表格），经禅道网页编辑表单写入 */
+    stepsHtml?: string
+    /** 「报告链接」行文案（按当前语言翻译），附件上传后拼进重现步骤末尾 */
+    reportLinkLabel?: string
+    files: { name: string; dataUrl: string }[]
+  }): Promise<{ ok: boolean; message: string; url?: string; id?: string; serverUrl?: string }> =>
+    ipcRenderer.invoke('zentao:pushBug', payload),
+  // 删除禅道 Bug（导出历史删除禅道记录时同步调用）
+  zentaoDeleteBug: (bugId: string): Promise<{ ok: boolean; message: string }> =>
+    ipcRenderer.invoke('zentao:deleteBug', bugId),
+  // 解决禅道 Bug（导出报告页「验收通过」时同步调用，resolution=fixed）
+  zentaoResolveBug: (bugId: string): Promise<{ ok: boolean; message: string }> =>
+    ipcRenderer.invoke('zentao:resolveBug', bugId),
+  // 禅道指派任务自动检查提醒（可选功能；轮询在独立 worker 线程，仅提醒不写禅道）
+  zentaoWatchGetState: (): Promise<{
+    enabled: boolean
+    intervalMin: number
+    types: 'task' | 'bug' | 'both'
+    lastCheckAt: number | null
+    lastStatus: 'ok' | 'error' | 'auth' | 'paused' | null
+    lastError: string
+    authExpired: boolean
+    pausedBySystem: boolean
+    messages: { id: string; kind: 'task' | 'bug'; refId: string; title: string; url: string; time: number; read: boolean }[]
+    unread: number
+  }> => ipcRenderer.invoke('zentaoWatch:getState'),
+  zentaoWatchSetConfig: (patch: { enabled?: boolean; intervalMin?: number; types?: 'task' | 'bug' | 'both' }): Promise<boolean> =>
+    ipcRenderer.invoke('zentaoWatch:setConfig', patch),
+  zentaoWatchMarkRead: (ids: string[] | 'all'): Promise<boolean> => ipcRenderer.invoke('zentaoWatch:markRead', ids),
+  zentaoWatchClearMessages: (): Promise<boolean> => ipcRenderer.invoke('zentaoWatch:clearMessages'),
+  zentaoWatchOpenTask: (url: string): Promise<boolean> => ipcRenderer.invoke('zentaoWatch:openTask', url),
+  // 轮询结果推送（messages 与 state 载荷一致：全量消息 + 状态快照）
+  zentaoWatchOnUpdate: (cb: (payload: unknown) => void): (() => void) => {
+    const listener = (_e: Electron.IpcRendererEvent, payload: unknown): void => cb(payload)
+    ipcRenderer.on('zentao-watch:state', listener)
+    return () => ipcRenderer.removeListener('zentao-watch:state', listener)
+  },
+  // 报告服务器（设置 → 服务器配置：地址即上传接口，HTML 报告打包 zip 上传，凭据走 Basic Auth）
+  reportServerTest: (): Promise<{ ok: boolean; message: string }> =>
+    ipcRenderer.invoke('reportServer:test'),
+  reportServerUpload: (payload: {
+    html: string
+    fileName: string
+  }): Promise<{ ok: boolean; message: string; url?: string }> =>
+    ipcRenderer.invoke('reportServer:upload', payload),
+  /** 删除服务器上的报告文件（传入历史记录的回访链接，主进程提取文件 ID 调 DELETE /api/files/{id}） */
+  reportServerDelete: (url: string): Promise<{ ok: boolean; message: string }> =>
+    ipcRenderer.invoke('reportServer:delete', url),
   // ───────────── 工作区设置（应用数据存放位置：磁盘占用 / 压缩包备份 / 恢复导入） ─────────────
   /** 更改工作区文件夹：主进程迁移现有数据并立即生效 */
   workspacePick: (): Promise<{ ok: boolean; canceled?: boolean; path?: string; message?: string }> =>

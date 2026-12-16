@@ -48,6 +48,12 @@ interface Props {
   mirrorLoupe?: { nx: number; ny: number } | null
   /** 吸色同步取样：本画布放大镜采样点变化/隐藏时上报（归一化坐标），由父层按「吸色工具 + 同步取样」门控 */
   onPickerPixel?: (p: { nx: number; ny: number } | null) => void
+  /** 定点分析区域框（shape=region）的运行态：running=分析中（高亮+转圈），error=失败（显示重试） */
+  regionStates?: Record<string, 'running' | 'error'>
+  /** 区域框分析失败后点击「重试」 */
+  onRetryRegion?: (regionId: string) => void
+  /** 区域框序号（与 Skill 弹窗区域清单一致）；不传按当前数组顺序编号 */
+  regionNoOf?: (issue: Issue) => number
 }
 
 /** 拖拽过程中把坐标限制在 0~1 */
@@ -66,6 +72,10 @@ const estTextWidth = (text: string, fontSize: number) =>
 
 /** 点位序号徽章宽度：随位数自适应加宽（2/3 位数），左右各留 5px；单数 18px 保持正圆 */
 const numBadgeW = (num: number): number => Math.max(18, Math.ceil(estTextWidth(String(num), 12) + 10))
+
+/** 画布内钳制：把徽章/文字锚点限制在画布可视区内（半宽 half + 2px 边距），画布尺寸未知时不钳制 */
+const clampInCanvas = (v: number, half: number, total: number): number =>
+  total > 0 ? Math.max(half + 2, Math.min(v, total - half - 2)) : v
 
 const SEVERITIES = ['suggestion', 'minor', 'major'] as const
 
@@ -100,7 +110,10 @@ export default function AnnotationCanvas({
   logicalWidth,
   pickerHexOnly,
   mirrorLoupe,
-  onPickerPixel
+  onPickerPixel,
+  regionStates,
+  onRetryRegion,
+  regionNoOf
 }: Props) {
   const { t } = useTranslation('annotationCanvas')
   const svgRef = useRef<SVGSVGElement>(null)
@@ -111,6 +124,9 @@ export default function AnnotationCanvas({
   const [draftArrow, setDraftArrow] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null)
   /** 测量工具：已点下的第一点 + 预览终点（第二次点击完成测量） */
   const [draftMeasure, setDraftMeasure] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null)
+  /** 测量预览最新端点（同步于每次 setDraftMeasure）：完成测量时落库取此值，保证
+   * 「拖动预览显示多少，完成后就显示多少」（完成点击的即时像素锁定落点与预览终点有细微差） */
+  const draftMeasureRef = useRef<{ x1: number; y1: number; x2: number; y2: number } | null>(null)
   /** 拖拽移动中的标注（渲染时用临时坐标覆盖原位置） */
   const [dragPos, setDragPos] = useState<{ id: string; rect: NormalizedRect } | null>(null)
 
@@ -191,11 +207,13 @@ export default function AnnotationCanvas({
   // 切换工具/卸载时清理测量半成品（卸载同时停掉放大镜步进动画，避免 rAF 泄漏）
   useEffect(() => {
     setDraftMeasure(null)
+    draftMeasureRef.current = null
     measureDoneRef.current = false
   }, [tool])
   useEffect(
     () => () => {
       setDraftMeasure(null)
+      draftMeasureRef.current = null
       stopLoupeStep()
     },
     []
@@ -449,13 +467,17 @@ export default function AnnotationCanvas({
       if (!draftMeasure) {
         const sp = curPxRef.current ?? toImagePixel(e.clientX, e.clientY)
         const sN = (sp && pxToNormalized(sp)) || start
-        setDraftMeasure({ x1: sN.x, y1: sN.y, x2: sN.x, y2: sN.y })
+        const first = { x1: sN.x, y1: sN.y, x2: sN.x, y2: sN.y }
+        draftMeasureRef.current = first
+        setDraftMeasure(first)
         const move = (ev: MouseEvent) => {
           const p = lockPixelFromEvent(ev.clientX, ev.clientY)
           const cur = (p && pxToNormalized(p)) || toNormalized(ev.clientX, ev.clientY)
           // 按住 Shift 吸附到 0/30/45/60/90°（含镜像方向）
           const end = ev.shiftKey ? snapMeasure(sN, cur) : cur
-          setDraftMeasure({ x1: sN.x, y1: sN.y, x2: end.x, y2: end.y })
+          const next = { x1: sN.x, y1: sN.y, x2: end.x, y2: end.y }
+          draftMeasureRef.current = next
+          setDraftMeasure(next)
         }
         const down = (ev: MouseEvent) => {
           window.removeEventListener('mousemove', move)
@@ -473,16 +495,23 @@ export default function AnnotationCanvas({
               measureDoneRef.current = false
             }, 0)
           }
-          const p = lockPixelFromEvent(ev.clientX, ev.clientY, true)
-          const cur = (p && pxToNormalized(p)) || toNormalized(ev.clientX, ev.clientY)
-          const end = ev.shiftKey ? snapMeasure(sN, cur) : cur
-          if (Math.hypot(end.x - sN.x, end.y - sN.y) > 0.005) {
+          // 终止步进动画、放大镜落点吸附到光标下精确像素（几何不用此次落点，见下）
+          lockPixelFromEvent(ev.clientX, ev.clientY, true)
+          // 落库几何与数值一律取拖动预览的最后端点（draftMeasureRef 随每次预览同步）：
+          // 完成点击的即时像素锁定会终止步进动画，落点与预览终点存在细微差，重算会让
+          // 完成值偏离预览读数——预览显示多少，完成后就显示多少
+          const previewed = draftMeasureRef.current
+          // 创建阈值按实际像素（≥1px）判断：归一化阈值（如 0.005）等效像素随图片尺寸漂移
+          // （整页长图竖向可等效 20px+），会静默吞掉 0-20px 的短测量——拖动有预览、点击后不创建
+          if (previewed && measurePx(previewed.x2 - sN.x, previewed.y2 - sN.y) >= 1) {
             onQuickCreate?.(
-              { x: sN.x, y: sN.y, width: end.x - sN.x, height: end.y - sN.y },
+              { x: sN.x, y: sN.y, width: previewed.x2 - sN.x, height: previewed.y2 - sN.y },
               targetImage,
-              { measurePx: measurePx(end.x - sN.x, end.y - sN.y) }
+              // +1 跨度语义（同预览读数）：测量线两端各覆盖半个像素格，视觉跨度 = 中心差 + 1
+              { measurePx: measurePx(previewed.x2 - sN.x, previewed.y2 - sN.y) + 1 }
             )
           }
+          draftMeasureRef.current = null
           setDraftMeasure(null)
         }
         window.addEventListener('mousemove', move)
@@ -713,19 +742,23 @@ export default function AnnotationCanvas({
           const useCustom = !!issue.color && issue.status !== 'fixed'
           // 拖拽移动中：用临时坐标覆盖原位置
           const R = dragPos && dragPos.id === issue.id ? dragPos.rect : issue
-          // 画布当前显示宽度：右侧贴边翻转判断用（首帧读不到按 0 处理，即不翻转）
-          const canvasW = svgRef.current?.getBoundingClientRect().width ?? 0
+          // 画布当前显示宽度：右侧贴边翻转判断用（ResizeObserver 同步，隐藏/过渡态为 0 时按不翻转处理）
+          const canvasW = canvasSize.w
 
           if (shape === 'point') {
+            // 贴画板边缘时徽章整体钳制在可视区内（水平半宽=徽章宽/2，垂直半高=9）
+            const badgeW = numBadgeW(num)
+            const bx = clampInCanvas(R.x * canvasSize.w, badgeW / 2, canvasSize.w)
+            const by = clampInCanvas(R.y * canvasSize.h, 9, canvasSize.h)
             return (
               <g key={issue.id}>
                 <circle className="anno-point-hit" cx={pct(R.x)} cy={pct(R.y)} r={16} onMouseDown={editHandler(issue)} />
                 {/* 序号徽章：圆角胶囊随位数自适应加宽（rx=9 两端保持半圆） */}
                 <rect
                   className={`anno-point ${sevCls} ${statusCls}${flashCls}${focusCls}`}
-                  x={R.x * canvasSize.w - numBadgeW(num) / 2}
-                  y={R.y * canvasSize.h - 9}
-                  width={numBadgeW(num)}
+                  x={bx - badgeW / 2}
+                  y={by - 9}
+                  width={badgeW}
                   height={18}
                   rx={9}
                   pointerEvents="none"
@@ -733,8 +766,8 @@ export default function AnnotationCanvas({
                 />
                 <text
                   className="anno-num point-num"
-                  x={pct(R.x)}
-                  y={pct(R.y)}
+                  x={bx}
+                  y={by}
                   textAnchor="middle"
                   dominantBaseline="central"
                   pointerEvents="none"
@@ -751,6 +784,9 @@ export default function AnnotationCanvas({
             const ey = R.y + R.height
             const mx = (R.x + ex) / 2
             const my = (R.y + ey) / 2
+            // 序号贴画板边缘时钳制在可视区内（字号 12px：半宽按序号字串估宽，半高约 8）
+            const nx = clampInCanvas(mx * canvasSize.w, estTextWidth(String(num), 12) / 2, canvasSize.w)
+            const ny = clampInCanvas(my * canvasSize.h, 8, canvasSize.h)
             return (
               <g key={issue.id}>
                 <line
@@ -771,8 +807,8 @@ export default function AnnotationCanvas({
                 />
                 <text
                   className={`anno-num ${sevCls}`}
-                  x={pct(mx)}
-                  y={pct(my)}
+                  x={nx}
+                  y={ny}
                   textAnchor="middle"
                   dominantBaseline="central"
                   pointerEvents="none"
@@ -796,67 +832,51 @@ export default function AnnotationCanvas({
             const lines = issue.description.split('\n')
             const textW = Math.max(0, ...lines.map((ln) => estTextWidth(ln, 14)))
             const flip = R.x * canvasW + textW + 4 > canvasW
-            // 产品标注：参考走查 point 样式在锚点画序号圆点，明确标注的是哪个点
-            const withPoint = pickerHexOnly
+            // 贴画板边缘钳制：锚点序号徽章限制在可视区内，多行文字整块相对点位垂直居中（顶行可见、末行不触底）
+            const bx = clampInCanvas(R.x * canvasSize.w, numBadgeW(num) / 2, canvasSize.w)
+            const ty = clampInCanvas(R.y * canvasSize.h, ((lines.length - 1) / 2) * 18 + 11, canvasSize.h)
             return (
               <g key={issue.id}>
-                {withPoint && (
-                  <>
-                    <circle className="anno-point-hit" cx={pct(R.x)} cy={pct(R.y)} r={16} onMouseDown={editHandler(issue)} />
-                    {/* 序号徽章：圆角胶囊随位数自适应加宽 */}
-                    <rect
-                      className={`anno-point ${sevCls} ${statusCls}${flashCls}${focusCls}`}
-                      x={R.x * canvasSize.w - numBadgeW(num) / 2}
-                      y={R.y * canvasSize.h - 9}
-                      width={numBadgeW(num)}
-                      height={18}
-                      rx={9}
-                      pointerEvents="none"
-                      style={useCustom ? { fill: issue.color! } : undefined}
-                    />
-                    <text
-                      className={`anno-num point-num ${statusCls}`}
-                      x={pct(R.x)}
-                      y={pct(R.y)}
-                      textAnchor="middle"
-                      dominantBaseline="central"
-                      pointerEvents="none"
-                      style={useCustom ? { fill: inkFor(issue.color!) } : undefined}
-                    >
-                      {num}
-                    </text>
-                  </>
-                )}
-                {/* 序号：走查模式文字向右延伸时放起点左侧，向左延伸时放起点右侧（与测量标注序号同款样式） */}
-                {!withPoint && (
-                  <text
-                    className={`anno-num ${sevCls}`}
-                    x={pct(R.x)}
-                    y={pct(R.y)}
-                    dx={flip ? 10 : -10}
-                    textAnchor={flip ? 'start' : 'end'}
-                    pointerEvents="none"
-                  >
-                    {num}
-                  </text>
-                )}
+                <circle className="anno-point-hit" cx={pct(R.x)} cy={pct(R.y)} r={16} onMouseDown={editHandler(issue)} />
+                {/* 点位序号徽章：圆角胶囊随位数自适应加宽，走查与手动标注文字样式统一 */}
+                <rect
+                  className={`anno-point ${sevCls} ${statusCls}${flashCls}${focusCls}`}
+                  x={bx - numBadgeW(num) / 2}
+                  y={ty - 9}
+                  width={numBadgeW(num)}
+                  height={18}
+                  rx={9}
+                  pointerEvents="none"
+                  style={useCustom ? { fill: issue.color! } : undefined}
+                />
+                <text
+                  className={`anno-num point-num ${statusCls}`}
+                  x={bx}
+                  y={ty}
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                  pointerEvents="none"
+                  style={useCustom ? { fill: inkFor(issue.color!) } : undefined}
+                >
+                  {num}
+                </text>
                 <text
                   className={`anno-text ${sevCls} ${statusCls}${flashCls}${focusCls}`}
-                  x={pct(R.x)}
-                  y={pct(R.y)}
-                  dx={withPoint ? (flip ? -13 : 13) : flip ? 10 : -10}
+                  x={bx}
+                  y={ty}
+                  dx={flip ? -13 : 13}
                   textAnchor={flip ? 'end' : 'start'}
-                  dominantBaseline={withPoint ? 'central' : undefined}
+                  dominantBaseline="central"
                   onMouseDown={editHandler(issue)}
                   style={useCustom ? { fill: issue.color! } : undefined}
                 >
-                  {/* 按 \n 拆行渲染：产品模式整块相对点位垂直居中，走查模式保持末行基线不变；空行用空格占位保证行距推进 */}
+                  {/* 按 \n 拆行渲染：整块相对点位垂直居中；空行用空格占位保证行距推进 */}
                   {lines.map((ln, idx) => (
                     <tspan
                       key={idx}
-                      x={pct(R.x)}
-                      dx={withPoint ? (flip ? -13 : 13) : flip ? 10 : -10}
-                      dy={idx === 0 ? (withPoint ? -((lines.length - 1) / 2) * 18 : -(lines.length - 1) * 18) : 18}
+                      x={bx}
+                      dx={flip ? -13 : 13}
+                      dy={idx === 0 ? -((lines.length - 1) / 2) * 18 : 18}
                     >
                       {ln || ' '}
                     </tspan>
@@ -873,6 +893,20 @@ export default function AnnotationCanvas({
             const my = (R.y + ey) / 2
             // 标签偏移方向：竖直线放右侧，水平/斜线放上方
             const vertical = Math.abs(R.width) < Math.abs(R.height)
+            // 贴画板边缘钳制：序号与数值标签沿延伸方向防溢出（竖直线序号/标签向右延伸，只需防右溢出；水平居中/偏上用双向钳制）
+            const numW = estTextWidth(String(num), 12)
+            const numX = vertical
+              ? Math.min(R.x * canvasSize.w + 10, canvasSize.w - numW - 2)
+              : Math.max(R.x * canvasSize.w - 10, numW + 2)
+            const numY = clampInCanvas(R.y * canvasSize.h, 9, canvasSize.h)
+            const labelText = issue.measureValue || `${Math.round(Math.hypot(R.width, R.height) * 1000)}px`
+            const labelW = estTextWidth(labelText, 12)
+            const labelX = vertical
+              ? Math.min(mx * canvasSize.w + 8, canvasSize.w - labelW - 2)
+              : clampInCanvas(mx * canvasSize.w, labelW / 2, canvasSize.w)
+            const labelY = vertical
+              ? clampInCanvas(my * canvasSize.h, 9, canvasSize.h)
+              : clampInCanvas(my * canvasSize.h - 9, 9, canvasSize.h)
             return (
               <g key={issue.id}>
                 <line
@@ -898,9 +932,8 @@ export default function AnnotationCanvas({
                 ))}
                 <text
                   className="anno-num"
-                  x={pct(R.x)}
-                  y={pct(R.y)}
-                  dx={vertical ? 10 : -10}
+                  x={numX}
+                  y={numY}
                   textAnchor={vertical ? 'start' : 'end'}
                   dominantBaseline="central"
                   pointerEvents="none"
@@ -910,16 +943,14 @@ export default function AnnotationCanvas({
                 {/* 测量值文字标签：同样支持点击打开详情 / 拖拽移动（文字不跟随自定义色：白色文字会与白描边融合） */}
                 <text
                   className={`anno-measure-label ${statusCls}${flashCls}${focusCls}`}
-                  x={pct(mx)}
-                  y={pct(my)}
-                  dx={vertical ? 8 : 0}
-                  dy={vertical ? 0 : -9}
+                  x={labelX}
+                  y={labelY}
                   textAnchor={vertical ? 'start' : 'middle'}
                   dominantBaseline="central"
                   pointerEvents="auto"
                   onMouseDown={editHandler(issue)}
                 >
-                  {issue.measureValue || `${Math.round(Math.hypot(R.width, R.height) * 1000)}px`}
+                  {labelText}
                 </text>
                 <line
                   className="anno-arrow-hit"
@@ -943,9 +974,10 @@ export default function AnnotationCanvas({
             // 点位色块：外侧描边与取样色形成对比（白色取样→深色描边，深色取样→白色描边），浅底/深底都可见
             const chipFill = hexValue || issue.color || (targetImage === 'design' ? '#3b82f6' : '#ef4444')
             // 贴右边缘时色值翻转到点位左侧，避免超出画板
-            const flip = R.x * canvasW + 11 + estTextWidth(displayText, 12) + 4 > canvasW
-            // 产品标注：色块圆点参考走查 point 样式放大并内嵌序号，明确取样的是哪个点
-            const withPoint = pickerHexOnly
+            const flip = R.x * canvasW + 13 + estTextWidth(displayText, 12) + 4 > canvasW
+            // 贴画板边缘钳制：序号色块徽章限制在可视区内（垂直半高 9）
+            const bx = clampInCanvas(R.x * canvasSize.w, numBadgeW(num) / 2, canvasSize.w)
+            const cy2 = clampInCanvas(R.y * canvasSize.h, 9, canvasSize.h)
             return (
               <g key={issue.id}>
                 {/* 大热区：点击打开编辑弹窗 */}
@@ -956,64 +988,36 @@ export default function AnnotationCanvas({
                   r={18}
                   onMouseDown={editHandler(issue)}
                 />
-                {/* 取样点色块：先画色块再画序号（序号内嵌色块中心不被遮挡）；产品标注模式徽章胶囊随位数加宽 */}
-                {withPoint ? (
-                  <rect
-                    className={`anno-pick-chip ${statusCls}${flashCls}${focusCls}`}
-                    x={R.x * canvasSize.w - numBadgeW(num) / 2}
-                    y={R.y * canvasSize.h - 9}
-                    width={numBadgeW(num)}
-                    height={18}
-                    rx={9}
-                    pointerEvents="none"
-                    stroke={inkFor(chipFill)}
-                    strokeWidth={1.5}
-                    style={{ fill: chipFill }}
-                  />
-                ) : (
-                  <circle
-                    className={`anno-pick-chip ${statusCls}${flashCls}${focusCls}`}
-                    cx={pct(R.x)}
-                    cy={pct(R.y)}
-                    r={7}
-                    pointerEvents="none"
-                    stroke={inkFor(chipFill)}
-                    strokeWidth={1.5}
-                    style={{ fill: chipFill }}
-                  />
-                )}
-                {/* 序号：走查模式放点位旁侧；产品标注模式内嵌色块圆点中心 */}
-                {withPoint ? (
-                  <text
-                    className={`anno-num point-num ${statusCls}`}
-                    x={pct(R.x)}
-                    y={pct(R.y)}
-                    textAnchor="middle"
-                    dominantBaseline="central"
-                    pointerEvents="none"
-                    style={{ fill: inkFor(chipFill) }}
-                  >
-                    {num}
-                  </text>
-                ) : (
-                  <text
-                    className={`anno-num ${sevCls}`}
-                    x={pct(R.x)}
-                    y={pct(R.y)}
-                    dx={flip ? 11 : -11}
-                    textAnchor={flip ? 'start' : 'end'}
-                    dominantBaseline="central"
-                    pointerEvents="none"
-                  >
-                    {num}
-                  </text>
-                )}
+                {/* 取样色徽章胶囊：序号内嵌色块中心（随位数自适应加宽），走查与手动标注吸色样式统一 */}
+                <rect
+                  className={`anno-pick-chip ${statusCls}${flashCls}${focusCls}`}
+                  x={bx - numBadgeW(num) / 2}
+                  y={cy2 - 9}
+                  width={numBadgeW(num)}
+                  height={18}
+                  rx={9}
+                  pointerEvents="none"
+                  stroke={inkFor(chipFill)}
+                  strokeWidth={1.5}
+                  style={{ fill: chipFill }}
+                />
+                <text
+                  className={`anno-num point-num ${statusCls}`}
+                  x={bx}
+                  y={cy2}
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                  pointerEvents="none"
+                  style={{ fill: inkFor(chipFill) }}
+                >
+                  {num}
+                </text>
                 {/* 颜色文字标签：可点击打开详情 */}
                 <text
                   className={`anno-pick-label ${statusCls}${flashCls}${focusCls}`}
                   x={pct(R.x)}
-                  y={pct(R.y)}
-                  dx={(withPoint ? 13 : 11) * (flip ? -1 : 1)}
+                  y={cy2}
+                  dx={13 * (flip ? -1 : 1)}
                   dy={0}
                   textAnchor={flip ? 'end' : 'start'}
                   dominantBaseline="central"
@@ -1027,7 +1031,101 @@ export default function AnnotationCanvas({
             )
           }
 
+          // 定点分析区域框（shape=region）：蓝色角标框 + 顶部标签「区域 N · 备注」；分析中高亮转圈，失败显示「重试」
+          if (shape === 'region') {
+            const st = regionStates?.[issue.id]
+            const label = `${t('regionTag', { n: regionNoOf ? regionNoOf(issue) : idx + 1 })}${issue.description ? ` · ${issue.description}` : ''}`
+            const lw = estTextWidth(label, 11) + 16
+            // 标签默认贴在框上方，贴顶时翻到框内；右侧贴边时左移避免溢出画布
+            const tagAbove = R.y * canvasSize.h > 24
+            const tx = Math.max(0, Math.min(R.x * canvasSize.w, canvasSize.w - lw))
+            const ty = tagAbove ? R.y * canvasSize.h - 22 : R.y * canvasSize.h + 4
+            return (
+              <g key={issue.id} className={`anno-region${st === 'running' ? ' running' : st === 'error' ? ' error' : ''}`}>
+                <rect
+                  className="anno-region-fill"
+                  x={pct(R.x)}
+                  y={pct(R.y)}
+                  width={pct(R.width)}
+                  height={pct(R.height)}
+                  pointerEvents="none"
+                />
+                <rect
+                  className="anno-region-box"
+                  x={pct(R.x)}
+                  y={pct(R.y)}
+                  width={pct(R.width)}
+                  height={pct(R.height)}
+                  pointerEvents="none"
+                />
+                {/* 边框命中区：拖动移动区域框；单击/双击打开备注编辑 */}
+                <rect
+                  x={pct(R.x)}
+                  y={pct(R.y)}
+                  width={pct(R.width)}
+                  height={pct(R.height)}
+                  fill="none"
+                  stroke="transparent"
+                  strokeWidth={10}
+                  pointerEvents="stroke"
+                  style={{ cursor: 'move' }}
+                  onMouseDown={editHandler(issue)}
+                  onDoubleClick={() => onEdit(issue)}
+                />
+                {/* 四角短线：与普通缺陷框区分 */}
+                {([
+                  [R.x, R.y, 1, 1],
+                  [R.x + R.width, R.y, -1, 1],
+                  [R.x, R.y + R.height, 1, -1],
+                  [R.x + R.width, R.y + R.height, -1, -1]
+                ] as const).map(([cx, cy, sx, sy], k) => (
+                  <path
+                    key={k}
+                    className="anno-region-corner"
+                    d={`M${(cx * canvasSize.w + sx * 14).toFixed(1)} ${(cy * canvasSize.h).toFixed(1)}L${(cx * canvasSize.w).toFixed(1)} ${(cy * canvasSize.h).toFixed(1)}L${(cx * canvasSize.w).toFixed(1)} ${(cy * canvasSize.h + sy * 14).toFixed(1)}`}
+                    pointerEvents="none"
+                  />
+                ))}
+                <g className="anno-region-tag" style={{ cursor: 'pointer' }} onDoubleClick={() => onEdit(issue)}>
+                  <rect x={tx} y={ty} width={lw} height={18} rx={4} />
+                  <text x={tx + 8} y={ty + 9} dominantBaseline="central">
+                    {label}
+                  </text>
+                </g>
+                {st === 'running' && (
+                  <g
+                    className="anno-region-spin"
+                    style={{ transform: `translate(${(R.x * canvasSize.w + R.width * canvasSize.w / 2).toFixed(1)}px, ${(R.y * canvasSize.h + R.height * canvasSize.h / 2).toFixed(1)}px)` }}
+                  >
+                    <circle r={15} />
+                    {/* 270° 对称弧：包围盒中心与背景圆心重合，保证旋转轴在背景中心 */}
+                    <path d="M0 -9 A9 9 0 1 1 -9 0" />
+                  </g>
+                )}
+                {st === 'error' && onRetryRegion && (
+                  <g
+                    className="anno-region-retry"
+                    style={{ transform: `translate(${(R.x * canvasSize.w + R.width * canvasSize.w / 2).toFixed(1)}px, ${(R.y * canvasSize.h + R.height * canvasSize.h / 2).toFixed(1)}px)` }}
+                    onMouseDown={(e) => {
+                      e.stopPropagation()
+                      onRetryRegion(issue.id)
+                    }}
+                  >
+                    <rect x={-30} y={-13} width={60} height={26} rx={13} />
+                    <text y={1} textAnchor="middle" dominantBaseline="central">
+                      {t('regionRetry')}
+                    </text>
+                  </g>
+                )}
+              </g>
+            )
+          }
+
           // rect（默认，兼容旧数据）：仅边框可点击/拖动，框内点击穿透以便其他工具继续标注
+          // 序号在框左上角内侧（hanging 顶对齐）：贴画板右/下边缘时钳制，避免溢出被裁切
+          const rectNumW = estTextWidth(String(num), 12)
+          const nx = canvasSize.w > 0 ? Math.min(R.x * canvasSize.w, canvasSize.w - rectNumW - 2) : R.x * canvasSize.w
+          const ny = canvasSize.h > 0 ? Math.min(R.y * canvasSize.h, canvasSize.h - 16) : R.y * canvasSize.h
           return (
             <g key={issue.id}>
               <rect
@@ -1054,8 +1152,8 @@ export default function AnnotationCanvas({
               />
               <text
                 className={`anno-num ${sevCls}`}
-                x={pct(R.x)}
-                y={pct(R.y)}
+                x={nx}
+                y={ny}
                 dominantBaseline="hanging"
                 pointerEvents="none"
               >
@@ -1066,7 +1164,13 @@ export default function AnnotationCanvas({
         })}
 
         {draft && (
-          <rect className="anno-draft" x={pct(draft.x)} y={pct(draft.y)} width={pct(draft.width)} height={pct(draft.height)} />
+          <rect
+            className={`anno-draft${tool === 'region' ? ' region-draft' : ''}`}
+            x={pct(draft.x)}
+            y={pct(draft.y)}
+            width={pct(draft.width)}
+            height={pct(draft.height)}
+          />
         )}
         {draftArrow && (
           <line
@@ -1115,9 +1219,11 @@ export default function AnnotationCanvas({
               }
               dominantBaseline="central"
             >
+              {/* 跨度语义：测量线两端各覆盖半个像素格，视觉跨度 = 中心差 + 1
+                  （测 3px 宽的元素首尾像素显示 3 而非 2），落库同加，保证预览=完成值 */}
               {`${Math.round(
                 measurePx(draftMeasure.x2 - draftMeasure.x1, draftMeasure.y2 - draftMeasure.y1)
-              )}px`}
+              ) + 1}px`}
             </text>
           </>
         )}

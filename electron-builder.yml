@@ -1,5 +1,5 @@
 appId: com.quweijia.ui-walkthrough
-productName: AI 走查工具
+productName: 视序 - AI 走查工作台
 directories:
   buildResources: build
   output: release/${version}
@@ -33,8 +33,8 @@ mac:
   # entitlementsInherit: build/entitlements.mac.plist
   # notarize: true
   category: public.app-category.developer-tools
-  # ASCII 产物名（中文文件名在 GitHub Release 等渠道会被清洗）
-  artifactName: AI-Walkthrough-${version}-${arch}.${ext}
+  # 安装包命名带品牌名 + 版本号（v3.0 起改为中文命名）
+  artifactName: 视序 - AI 走查工作台-${version}-${arch}.${ext}
   target:
     # 双架构 dmg（x64 Intel / arm64 Apple Silicon）；不产出 zip
     - target: dmg
@@ -42,10 +42,11 @@ mac:
         - x64
         - arm64
 win:
-  icon: build/icon.png
+  # 独立多尺寸 ico（16~256）：徽章满幅铺满画布（Windows 规范），修复任务栏/桌面图标比其他应用小一圈的问题；
+  # macOS 用 icon.png/icns（Apple 规范自带留边），两者不共用
+  icon: build/icon.ico
   # 未签名，Windows 安装/运行时可能弹出 SmartScreen 提示（选择「仍要运行」即可）
-  # 无独立 .ico，electron-builder 自动从 1024px png 转换
-  artifactName: AI-Walkthrough-${version}-x64-setup.${ext}
+  artifactName: 视序 - AI 走查工作台-${version}-x64-setup.${ext}
   target:
     - target: nsis
       arch:
@@ -59,7 +60,7 @@ nsis:
   language: '2052'
   installerLanguages:
     - zh_CN
-  # 桌面 / 开始菜单快捷方式，快捷方式名用 productName（AI 走查工具）
+  # 桌面 / 开始菜单快捷方式，快捷方式名用 productName（视序 - AI 走查工作台）
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: ${productName}

@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 
 /**
- * 产品模式（产品标注工具）全局开关。
+ * 产品模式（产品标注工作台）全局开关。
  *
  * - 持久化：沿用 electron 配置文件（config:get / config:set），重启后状态保持
  * - 联动：切换后广播 CustomEvent('product-mode-change')，与 spec-menu-change / app-theme-change 同一先例；

@@ -83,15 +83,24 @@ export default function App() {
   }, [])
 
   // 启动默认进入最近访问页面：模式开关在 load() 中已按上次退出状态恢复，/recent 两种模式
-  // 共用且内容随模式切换（路由守卫不拦截）；仅在初始落地路由 `/` 时接管一次，用户手动回 `/` 不再劫持
+  // 共用且内容随模式切换（路由守卫不拦截）；仅在启动落地路由 `/` 时接管一次。此前以
+  // 「当前 pathname === '/' 且未接管」为条件存在竞态：load 完成前用户跳去其他页面时标记
+  // 未写入，之后任意时刻手动回 `/`（如点侧边栏「项目列表」）都会被误劫持到 /recent——
+  // 现改为记录启动落地路由，用户一旦离开过该路由即解除武装（离开后再回也不劫持）
   const loaded = useProductModeStore((s) => s.loaded)
   const bootLocation = useLocation()
   const bootNavigate = useNavigate()
+  const bootLandingPath = useRef(bootLocation.pathname)
   const bootNavigated = useRef(false)
   useEffect(() => {
-    if (!loaded || bootNavigated.current || bootLocation.pathname !== '/') return
+    if (bootNavigated.current) return
+    if (bootLocation.pathname !== bootLandingPath.current) {
+      bootNavigated.current = true
+      return
+    }
+    if (!loaded) return
     bootNavigated.current = true
-    bootNavigate('/recent', { replace: true })
+    if (bootLocation.pathname === '/') bootNavigate('/recent', { replace: true })
   }, [loaded, bootLocation.pathname, bootNavigate])
 
   return (

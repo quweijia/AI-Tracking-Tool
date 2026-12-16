@@ -55,7 +55,7 @@ function sseDelta(payload: string): { delta: string; reasoning: string; finishRe
 const pending = new Map<string, AbortController>()
 
 /** 提示词优化 meta-prompt：把用户草稿改写为更清晰的走查提问，不改变原意 */
-const OPTIMIZE_SYSTEM_PROMPT = `你是「UI 走查工具」AI 助手的提示词优化器。用户会给你一段他想问走查助手的草稿提问，请把它改写为一条更清晰、更具体、可直接执行的提问。
+const OPTIMIZE_SYSTEM_PROMPT = `你是「视序 - AI 走查工作台」AI 助手的提示词优化器。用户会给你一段他想问走查助手的草稿提问，请把它改写为一条更清晰、更具体、可直接执行的提问。
 
 要求：
 - 保持用户的原意和意图，不添加用户没提的需求

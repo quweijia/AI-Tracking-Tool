@@ -17,5 +17,21 @@ export default {
   compositorStale: '页面渲染长时间未更新，截图已中止以避免内容重复，请重试',
   notLoaded: '未加载页面',
   refresh: '刷新',
-  emptyUrlHint: '输入开发环境页面 URL 后加载'
+  emptyUrlHint: '输入开发环境页面 URL 后加载',
+  navBack: '返回',
+  navForward: '前进',
+  navHardReload: '重新加载（含走查会话注入）',
+  addrPlaceholder: '输入网址，回车加载',
+  invalidUrl: '网址无效或不受支持（仅允许 http/https）',
+  navBlocked: '已拦截不受支持的跳转：{{url}}',
+  errDns: '域名解析失败（DNS）：请检查网址拼写或网络连接',
+  errTimeout: '连接超时：服务器长时间无响应，请稍后重试或检查网络',
+  errRefused: '连接被拒绝：目标服务未启动或端口不可达',
+  errReset: '连接被重置：网络中断或服务器异常，请重试',
+  errUnreachable: '网络不可达：请检查网络或代理设置',
+  errSsl: 'SSL/TLS 协议错误：站点加密配置异常',
+  errCert: '站点证书校验失败：证书无效或已过期',
+  retryLoad: '重新加载',
+  navTip: '网页视图：输入网址回车加载，页面正常可交互；采集进行时会临时回到后台',
+  pickBusy: '拾取已在进行中，请先完成或取消当前拾取'
 }

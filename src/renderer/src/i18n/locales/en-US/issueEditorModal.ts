@@ -18,6 +18,7 @@ export default {
   delete: 'Delete',
   cancel: 'Cancel',
   save: 'Save',
+  locateBtn: 'Locate in page',
   cat_prototype: 'Prototype note',
   cat_spacing: 'Spacing',
   cat_typography: 'Typography',

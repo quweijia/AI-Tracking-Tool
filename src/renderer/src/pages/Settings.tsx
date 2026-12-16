@@ -1,11 +1,24 @@
 import { useEffect, useMemo, useState } from 'react'
-import { useLocation, useNavigate } from 'react-router-dom'
+import { useNavigate } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import type { ReactNode } from 'react'
 import pkg from '../../../../package.json'
 import appIconUrl from '../assets/app-icon.png'
 import aboutLogoFrameUrl from '../assets/app-icon.png?inline'
 import aboutLogoSpriteUrl from '../assets/about-logo-sprite.png'
+import logoFeishuUrl from '../assets/logo-feishu.png'
+import logoTencentUrl from '../assets/logo-tencent-docs.png'
+import logoWpsUrl from '../assets/logo-wps.svg'
+import logoZentaoUrl from '../assets/logo-zentao.png'
+import aboutFeatImportUrl from '../assets/about-feat-import.png'
+import aboutFeatDevUrl from '../assets/about-feat-devurl.png'
+import aboutFeatCompareUrl from '../assets/about-feat-compare.png'
+import aboutFeatAiUrl from '../assets/about-feat-ai.png'
+import aboutFeatAnnotateUrl from '../assets/about-feat-annotate.png'
+import aboutFeatReportUrl from '../assets/about-feat-report.png'
+import aboutFeatWorkflowUrl from '../assets/about-feat-workflow.png'
+import aboutFeatLocalUrl from '../assets/about-feat-local.png'
+import aboutFeatAssistantUrl from '../assets/about-feat-assistant.png'
 import { db } from '../db'
 import { useSettingsStore } from '../stores/settings'
 import { useProductModeStore } from '../stores/productMode'
@@ -32,6 +45,8 @@ interface AIModel {
   model: string
   vision: boolean
   createdAt: number
+  /** 启用开关：停用后 AI 模型选择列表不显示该模型（undefined 视为启用） */
+  enabled?: boolean
 }
 
 /** 文档平台凭据（飞书 / 腾讯文档 / 金山文档），字段由各平台 DocAppCard fields 定义 */
@@ -48,6 +63,8 @@ interface SkillItem {
   url: string
   /** Zip 包导入的指南文档内容（AI 识别时注入提示词） */
   guides?: string[]
+  /** 启用开关：停用后 AI 走查技能选择列表不显示该技能（undefined 视为启用） */
+  enabled?: boolean
 }
 
 /** 主题模式：跟随系统 / 手动浅色 / 手动深色（Layout 同步监听 localStorage + 自定义事件） */
@@ -271,11 +288,19 @@ function ModelsSection() {
   const persistModels = async (next: AIModel[], nextDefault?: string) => {
     setModels(next)
     const def = nextDefault !== undefined ? nextDefault : defaultId
-    // 默认模型被删除时自动切换到第一个
-    const finalDef = next.some((m) => m.id === def) ? def : (next[0]?.id ?? '')
+    // 默认模型被删除/全部停用时自动切换到第一个启用模型
+    const finalDef = next.some((m) => m.id === def && m.enabled !== false) ? def : (next.find((m) => m.enabled !== false)?.id ?? '')
     if (finalDef !== defaultId) setDefaultId(finalDef)
     await window.electronAPI.setConfig('aiModels', next)
     await window.electronAPI.setConfig('aiDefaultModelId', finalDef)
+  }
+
+  /** 启用开关：停用后从 AI 模型选择列表隐藏；停用默认模型时自动切换到第一个启用模型 */
+  const toggleModel = (m: AIModel) => {
+    const next = models.map((x) => (x.id === m.id ? { ...x, enabled: x.enabled === false } : x))
+    const nextDefault =
+      m.enabled !== false && m.id === defaultId ? (next.find((x) => x.id !== m.id && x.enabled !== false)?.id ?? '') : undefined
+    void persistModels(next, nextDefault)
   }
 
   const testModel = async (id: string) => {
@@ -314,8 +339,15 @@ function ModelsSection() {
         {!loaded ? null : models.length === 0 ? (
           <p className="settings-empty">{t('emptyModels')}</p>
         ) : (
-          <div className="model-list">
-            {models.map((m) => (
+          (() => {
+            // 默认模型置顶，其余启用按原顺序；已停用分组置底
+            const enabledList = models.filter((m) => m.enabled !== false)
+            const disabledList = models.filter((m) => m.enabled === false)
+            const ordered =
+              defaultId && enabledList.some((m) => m.id === defaultId)
+                ? [...enabledList.filter((m) => m.id === defaultId), ...enabledList.filter((m) => m.id !== defaultId)]
+                : enabledList
+            const renderItem = (m: AIModel) => (
               <div key={m.id} className={`model-item${m.id === defaultId ? ' default' : ''}`}>
                 <div className="model-item-head">
                   <span className="model-name">{m.name}</span>
@@ -371,10 +403,27 @@ function ModelsSection() {
                       <IconTrash />
                     </button>
                   </Tooltip>
+                  <button
+                    type="button"
+                    className={`switch ${m.enabled !== false ? 'on' : ''}`}
+                    title={m.enabled !== false ? t('switchDisable') : t('switchEnable')}
+                    onClick={() => toggleModel(m)}
+                  />
                 </div>
               </div>
-            ))}
-          </div>
+            )
+            return (
+              <>
+                {ordered.length > 0 && <div className="model-list">{ordered.map(renderItem)}</div>}
+                {disabledList.length > 0 && (
+                  <>
+                    <p className="disabled-group-label">{t('disabledGroup', { count: disabledList.length })}</p>
+                    <div className="model-list disabled-list">{disabledList.map(renderItem)}</div>
+                  </>
+                )}
+              </>
+            )
+          })()
         )}
       </Section>
 
@@ -853,7 +902,8 @@ function LayeredToleranceSection() {
     { key: 'weightModule', label: t('layered_w_module'), hint: t('layered_w_module_hint') },
     { key: 'weightElement', label: t('layered_w_element'), hint: t('layered_w_element_hint') },
     { key: 'weightPosition', label: t('layered_w_position'), hint: t('layered_w_position_hint') },
-    { key: 'weightSize', label: t('layered_w_size'), hint: t('layered_w_size_hint') }
+    { key: 'weightSize', label: t('layered_w_size'), hint: t('layered_w_size_hint') },
+    { key: 'weightStyle', label: t('layered_w_style'), hint: t('layered_w_style_hint') }
   ]
 
   return (
@@ -1102,9 +1152,12 @@ function McpSection() {
       {!loaded ? null : mcps.length === 0 ? (
         <p className="settings-empty">{t('emptyMcps')}</p>
       ) : (
-        <div className="model-list">
-          {mcps.map((m) => (
-            <div key={m.id} className={`model-item${m.enabled === false ? ' disabled' : ''}`}>
+        (() => {
+          // 启用服务在上、已停用收纳「已停用」分组（与 SkillHub 技能列表交互一致）
+          const enabledList = mcps.filter((x) => x.enabled !== false)
+          const disabledList = mcps.filter((x) => x.enabled === false)
+          const renderItem = (m: McpItem) => (
+            <div key={m.id} className="model-item">
               <div className="model-item-head">
                 <span className="model-name">{m.name}</span>
                 {m.enabled !== false ? (
@@ -1151,15 +1204,27 @@ function McpSection() {
                 <p className={`model-test-msg ${testMsg[m.id].ok ? 'ok' : 'err'}`}>{testMsg[m.id].text}</p>
               )}
             </div>
-          ))}
-        </div>
+          )
+          return (
+            <>
+              {enabledList.length > 0 && <div className="model-list">{enabledList.map(renderItem)}</div>}
+              {disabledList.length > 0 && (
+                <>
+                  <p className="disabled-group-label">{t('disabledGroup', { count: disabledList.length })}</p>
+                  <div className="model-list disabled-list">{disabledList.map(renderItem)}</div>
+                </>
+              )}
+            </>
+          )
+        })()
       )}
       {(showNew || editing) && (
         <McpModal
           initial={editing ?? undefined}
           onSave={(m) => {
             const exists = mcps.some((x) => x.id === m.id)
-            void persist(exists ? mcps.map((x) => (x.id === m.id ? m : x)) : [...mcps, m])
+            // 展开保留原条目字段（enabled 等）：弹窗只回传表单字段，整体替换会把停用项重置回启用
+            void persist(exists ? mcps.map((x) => (x.id === m.id ? { ...x, ...m } : x)) : [...mcps, m])
             setShowNew(false)
             setEditing(null)
           }}
@@ -1277,6 +1342,10 @@ function SkillsSection() {
     await window.electronAPI.setConfig('skills', next)
   }
 
+  /** 启用开关：停用后 AI 走查技能选择列表不显示该技能（undefined → 停用 → 启用） */
+  const toggleSkill = (s: SkillItem) =>
+    void persist(skills.map((x) => (x.id === s.id ? { ...x, enabled: x.enabled === false } : x)))
+
   /** 导入 Zip 技能包：解析 manifest 与 .md 指南后入列 */
   const importZip = async () => {
     setImporting(true)
@@ -1327,8 +1396,11 @@ function SkillsSection() {
       {!loaded ? null : skills.length === 0 ? (
         <p className="settings-empty">{t('emptySkills')}</p>
       ) : (
-        <div className="model-list">
-          {skills.map((s) => (
+        (() => {
+          // 启用技能在上、已停用在下（保持各自原有添加顺序）
+          const enabledList = skills.filter((s) => s.enabled !== false)
+          const disabledList = skills.filter((s) => s.enabled === false)
+          const renderItem = (s: SkillItem) => (
             <div key={s.id} className="model-item">
               <div className="model-item-head">
                 <span className="model-name">{s.name}</span>
@@ -1360,10 +1432,27 @@ function SkillsSection() {
                 >
                   <IconTrash />
                 </button>
+                <button
+                  type="button"
+                  className={`switch ${s.enabled !== false ? 'on' : ''}`}
+                  title={s.enabled !== false ? t('switchDisable') : t('switchEnable')}
+                  onClick={() => toggleSkill(s)}
+                />
               </div>
             </div>
-          ))}
-        </div>
+          )
+          return (
+            <>
+              {enabledList.length > 0 && <div className="model-list">{enabledList.map(renderItem)}</div>}
+              {disabledList.length > 0 && (
+                <>
+                  <p className="disabled-group-label">{t('disabledGroup', { count: disabledList.length })}</p>
+                  <div className="model-list disabled-list">{disabledList.map(renderItem)}</div>
+                </>
+              )}
+            </>
+          )
+        })()
       )}
       {(showNew || editing) && (
         <SkillModal
@@ -1395,27 +1484,206 @@ interface DocAppField {
 /** 连通性测试函数（各平台主进程 IPC 验证凭据） */
 type DocAppTester = () => Promise<{ ok: boolean; message: string }>
 
-/** 应用授权连接卡片：凭据保存 + 测试连接（编辑态 / 已存只读两态） */
-function DocAppCard({
+/** 应用授权图标：官方应用 logo（白底瓷片衬底，深浅主题观感一致） */
+function AuthAppIcon({ logo }: { logo: string }) {
+  return (
+    <span className="auth-app-icon">
+      <img src={logo} alt="" draggable={false} />
+    </span>
+  )
+}
+
+/** 报告服务器图标（内部服务无品牌 logo，中性服务器图形 + 灰底瓷片） */
+const ServerGlyph = () => (
+  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <rect x="3" y="4" width="18" height="7" rx="2" />
+    <rect x="3" y="13" width="18" height="7" rx="2" />
+    <line x1="7" y1="7.5" x2="7.01" y2="7.5" />
+    <line x1="7" y1="16.5" x2="7.01" y2="16.5" />
+  </svg>
+)
+
+/** 应用授权卡片：图标 + 名称 + 一行描述 + 绑定状态（点击弹窗设置 / 修改连接参数） */
+function AuthAppCard({
+  icon,
   title,
   desc,
-  configKey,
-  fields,
-  tester
+  bound,
+  link,
+  linkTip,
+  onOpen
 }: {
+  icon: ReactNode
   title: string
   desc: string
-  /** config 存储键：feishu / tencentDocs / kingsoftDocs */
+  bound: boolean
+  /** 应用官网 / 开放平台链接（有值时点击 logo 直接打开，不再弹设置窗） */
+  link?: string
+  linkTip?: string
+  onOpen: () => void
+}) {
+  const { t } = useTranslation('settings')
+  const openLink = () => {
+    void window.electronAPI.openBrowserWindow(link)
+  }
+  return (
+    <button type="button" className="auth-card" onClick={onOpen}>
+      {link ? (
+        <span
+          className="auth-icon-link"
+          role="link"
+          tabIndex={0}
+          title={linkTip}
+          aria-label={linkTip}
+          onClick={(e) => {
+            e.stopPropagation()
+            openLink()
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.stopPropagation()
+              openLink()
+            }
+          }}
+        >
+          {icon}
+        </span>
+      ) : (
+        icon
+      )}
+      <span className="auth-card-info">
+        <span className="auth-card-head">
+          <span className="auth-card-title">{title}</span>
+          <span className={`auth-card-state${bound ? ' bound' : ''}`}>{bound ? t('authBound') : t('authNotBound')}</span>
+        </span>
+        <span className="auth-card-desc" title={desc}>{desc}</span>
+      </span>
+      <span className={`auth-card-go${bound ? '' : ' plus'}`}>{bound ? '›' : '+'}</span>
+    </button>
+  )
+}
+
+/** 禅道指派提醒状态快照（与主进程 zentaoWatch:getState 载荷一致） */
+interface ZentaoWatchSnapshot {
+  enabled: boolean
+  intervalMin: number
+  types: 'task' | 'bug' | 'both'
+  lastCheckAt: number | null
+  lastStatus: 'ok' | 'error' | 'auth' | 'paused' | null
+  lastError: string
+  authExpired: boolean
+  pausedBySystem: boolean
+  unread: number
+}
+
+/**
+ * 禅道指派提醒设置面板（禅道授权弹窗扩展区）：独立开关 + 轮询间隔 + 监控范围 + 检查状态调试信息。
+ * 变更即保存（走独立 zentaoWatch 配置键），与上方凭据「保存/测试」按钮互不影响；
+ * 关闭状态下主进程不初始化轮询 worker、不发任何请求。
+ */
+function ZentaoWatchPanel() {
+  const { t } = useTranslation('settings')
+  const [state, setState] = useState<ZentaoWatchSnapshot | null>(null)
+
+  useEffect(() => {
+    window.electronAPI.zentaoWatchGetState().then((s) => setState(s))
+    const off = window.electronAPI.zentaoWatchOnUpdate((payload) => setState(payload as ZentaoWatchSnapshot))
+    return off
+  }, [])
+
+  const update = async (patch: { enabled?: boolean; intervalMin?: number; types?: 'task' | 'bug' | 'both' }) => {
+    setState((prev) => (prev ? { ...prev, ...patch } : prev))
+    await window.electronAPI.zentaoWatchSetConfig(patch)
+  }
+
+  const statusLabel = (s: ZentaoWatchSnapshot): { cls: string; text: string } => {
+    if (s.authExpired || s.lastStatus === 'auth') return { cls: 'err', text: t('zwStatusAuth') }
+    if (s.pausedBySystem) return { cls: '', text: t('zwPausedSystem') }
+    if (s.lastStatus === 'paused') return { cls: '', text: t('zwStatusPaused') }
+    if (s.lastStatus === 'error') return { cls: 'err', text: `${t('zwStatusError')}${s.lastError ? ` · ${s.lastError}` : ''}` }
+    if (s.lastStatus === 'ok') return { cls: 'ok', text: t('zwStatusOk') }
+    return { cls: '', text: t('zwNever') }
+  }
+
+  return (
+    <div className="zw-panel">
+      <div className="zw-panel-title">{t('zwSection')}</div>
+      <p className="zw-panel-hint">{t('zwHint')}</p>
+      <div className="zw-row">
+        <span className="zw-row-label">{t('zwToggle')}</span>
+        <button
+          type="button"
+          className={`zw-switch${state?.enabled ? ' on' : ''}`}
+          onClick={() => void update({ enabled: !state?.enabled })}
+          aria-pressed={state?.enabled ?? false}
+        />
+      </div>
+      {state?.enabled ? (
+        <>
+          <div className="zw-row">
+            <span className="zw-row-label">{t('zwInterval')}</span>
+            <select
+              className="input zw-select"
+              value={state.intervalMin}
+              onChange={(e) => void update({ intervalMin: Number(e.target.value) })}
+            >
+              <option value={3}>{t('zwIntervalMin', { n: 3 })}</option>
+              <option value={5}>{t('zwIntervalMin', { n: 5 })}</option>
+              <option value={10}>{t('zwIntervalMin', { n: 10 })}</option>
+            </select>
+          </div>
+          <div className="zw-row">
+            <span className="zw-row-label">{t('zwTypes')}</span>
+            <select
+              className="input zw-select"
+              value={state.types}
+              onChange={(e) => void update({ types: e.target.value as 'task' | 'bug' | 'both' })}
+            >
+              <option value="task">{t('zwTypesTask')}</option>
+              <option value="bug">{t('zwTypesBug')}</option>
+              <option value="both">{t('zwTypesBoth')}</option>
+            </select>
+          </div>
+        </>
+      ) : null}
+      <div className="zw-status">
+        <span className="zw-status-line">
+          {t('zwLastCheck')}
+          {state?.lastCheckAt ? ` ${new Date(state.lastCheckAt).toLocaleString()}` : ''}
+        </span>
+        {state ? (
+          <span className={`zw-status-line ${statusLabel(state).cls}`}>{statusLabel(state).text}</span>
+        ) : null}
+      </div>
+    </div>
+  )
+}
+
+/** 应用授权设置弹窗：连接参数填写 / 修改 + 测试连接 */
+function AuthAppModal({
+  icon,
+  title,
+  configKey,
+  fields,
+  tester,
+  extra,
+  onClose,
+  onSaved
+}: {
+  icon: ReactNode
+  title: string
   configKey: string
   fields: DocAppField[]
   tester: DocAppTester
+  /** 弹窗扩展区（如禅道指派提醒设置面板，与凭据保存按钮互不干扰） */
+  extra?: ReactNode
+  onClose: () => void
+  /** 保存成功后回调（刷新卡片绑定状态） */
+  onSaved: () => void
 }) {
   const { t } = useTranslation('settings')
   const [cred, setCred] = useState<Record<string, string>>({})
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
-  /** 凭据已保存：只读展示，点「编辑」再进输入态 */
-  const [saved, setSaved] = useState(false)
-  const [editing, setEditing] = useState(false)
 
   useEffect(() => {
     window.electronAPI.getConfig().then((cfg) => {
@@ -1423,16 +1691,22 @@ function DocAppCard({
       const next: Record<string, string> = {}
       fields.forEach((fd) => (next[fd.key] = f[fd.key] ?? ''))
       setCred(next)
-      setSaved(fields.every((fd) => (f[fd.key] ?? '').trim()))
-      setEditing(!fields.every((fd) => (f[fd.key] ?? '').trim()))
     })
   }, [configKey, fields])
 
+  // Esc 关闭
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose])
+
   const save = async () => {
     await window.electronAPI.setConfig(configKey, cred)
-    setSaved(true)
-    setEditing(false)
     setMsg({ ok: true, text: t('saved') })
+    onSaved()
   }
 
   const test = async () => {
@@ -1451,64 +1725,81 @@ function DocAppCard({
     }
   }
 
-  const msgNode = msg ? (
-    <span className={msg.ok ? 'ok-label' : 'model-test-msg err inline'}>{msg.text}</span>
-  ) : null
-
   return (
-    <Section title={title} desc={desc}>
-      {editing ? (
-        <>
-          <div className="docapp-fields">
-            {fields.map((fd) => (
-              <input
-                key={fd.key}
-                className="input"
-                placeholder={fd.placeholder}
-                value={cred[fd.key] ?? ''}
-                onChange={(e) => setCred({ ...cred, [fd.key]: e.target.value })}
-              />
-            ))}
+    <div className="modal-mask" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="modal auth-modal">
+        <button type="button" className="auth-modal-close" onClick={onClose} aria-label={t('cancel')}>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+            <path d="M18 6 6 18" />
+            <path d="m6 6 12 12" />
+          </svg>
+        </button>
+        <h3>
+          {icon}
+          <span>{title}</span>
+        </h3>
+        <p className="auth-modal-hint">{t('authModalHint')}</p>
+        {fields.map((fd) => (
+          <div className="auth-modal-field" key={fd.key}>
+            <label className="field-label">{fd.label}</label>
+            <input
+              className="input"
+              placeholder={fd.placeholder}
+              value={cred[fd.key] ?? ''}
+              onChange={(e) => setCred({ ...cred, [fd.key]: e.target.value })}
+            />
           </div>
-          <div className="form-row settings-feishu-actions">
-            <button className="btn-primary" onClick={save}>
-              {t('save')}
-            </button>
-            <button className="btn-secondary" onClick={test}>
-              {t('testConn')}
-            </button>
-            {msgNode}
-          </div>
-        </>
-      ) : (
-        <div className="feishu-view">
-          {fields.map((fd) => (
-            <div className="feishu-view-row" key={fd.key}>
-              <span className="feishu-view-label">{fd.label}</span>
-              <span className="feishu-view-value">
-                {fd.secret && saved ? t('maskedSaved') : cred[fd.key] || t('notConfigured')}
-              </span>
-            </div>
-          ))}
-          <div className="form-row settings-feishu-actions">
-            <button className="btn-secondary" onClick={() => setEditing(true)}>
-              {t('edit')}
-            </button>
-            <button className="btn-secondary" onClick={test}>
-              {t('testConn')}
-            </button>
-            {msgNode}
-          </div>
+        ))}
+        {extra}
+        <div className="form-row settings-feishu-actions">
+          <button className="btn-primary" onClick={save}>
+            {t('save')}
+          </button>
+          <button className="btn-secondary" onClick={test}>
+            {t('testConn')}
+          </button>
+          {msg ? (
+            <span className={msg.ok ? 'ok-label' : 'model-test-msg err inline'}>{msg.text}</span>
+          ) : null}
         </div>
-      )}
-    </Section>
+      </div>
+    </div>
   )
 }
 
-/** 应用授权：飞书 / 腾讯文档 / 金山文档 连接配置（均支持测试连接与导出创建） */
+/** 应用授权：飞书 / 腾讯文档 / 金山文档 / 禅道 连接卡片网格（点击弹窗设置或修改连接参数） */
 function AuthSection() {
   const { t } = useTranslation('settings')
-  // 三平台连接卡字段（useMemo 保持引用稳定，避免 DocAppCard 的 useEffect 反复重置编辑态）
+  /** 各应用绑定状态（凭据必填项已保存即视为已绑定） */
+  const [bound, setBound] = useState<Record<string, boolean>>({})
+  /** 当前打开设置弹窗的应用 key */
+  const [openKey, setOpenKey] = useState<string | null>(null)
+  /** 禅道已绑定的服务地址（logo 直达用，未绑定时回退官网） */
+  const [zentaoUrl, setZentaoUrl] = useState('')
+
+  const reload = () => {
+    window.electronAPI.getConfig().then((cfg) => {
+      const isBound = (key: string, keys: string[]) => {
+        const f = (cfg[key] ?? {}) as Record<string, string | undefined>
+        return keys.every((k) => (f[k] ?? '').trim())
+      }
+      setBound({
+        feishu: isBound('feishu', ['appId', 'appSecret']),
+        tencentDocs: isBound('tencentDocs', ['clientId', 'accessToken', 'openId']),
+        kingsoftDocs: isBound('kingsoftDocs', ['appId', 'appSecret']),
+        zentao: isBound('zentao', ['baseUrl', 'account', 'password'])
+      })
+      const z = (cfg.zentao ?? {}) as Record<string, string | undefined>
+      setZentaoUrl((z.baseUrl ?? '').trim())
+    })
+  }
+
+  useEffect(() => {
+    reload()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // 三平台连接卡字段（useMemo 保持引用稳定，避免弹窗 useEffect 反复重置输入）
   const feishuFields = useMemo<DocAppField[]>(
     () => [
       { key: 'appId', label: 'App ID', placeholder: t('feishuAppIdPlaceholder') },
@@ -1531,30 +1822,153 @@ function AuthSection() {
     ],
     [t]
   )
+  const zentaoFields = useMemo<DocAppField[]>(
+    () => [
+      { key: 'baseUrl', label: t('zentaoBaseUrl'), placeholder: t('zentaoBaseUrlPlaceholder') },
+      { key: 'account', label: t('zentaoAccount'), placeholder: t('zentaoAccount') },
+      { key: 'password', label: t('zentaoPassword'), placeholder: '********', secret: true }
+    ],
+    [t]
+  )
+
+  const apps: {
+    key: string
+    icon: ReactNode
+    title: string
+    desc: string
+    fields: DocAppField[]
+    tester: DocAppTester
+    /** 应用官网 / 开放平台链接（卡片 logo 可点击直达） */
+    link?: string
+  }[] = [
+    {
+      key: 'feishu',
+      icon: <AuthAppIcon logo={logoFeishuUrl} />,
+      title: t('feishuTitle'),
+      desc: t('feishuDesc'),
+      fields: feishuFields,
+      tester: () => window.electronAPI.feishuTest(),
+      link: 'https://open.feishu.cn/'
+    },
+    {
+      key: 'tencentDocs',
+      icon: <AuthAppIcon logo={logoTencentUrl} />,
+      title: t('tencentTitle'),
+      desc: t('tencentDesc'),
+      fields: tencentFields,
+      tester: () => window.electronAPI.tencentTest(),
+      link: 'https://docs.qq.com/open'
+    },
+    {
+      key: 'kingsoftDocs',
+      icon: <AuthAppIcon logo={logoWpsUrl} />,
+      title: t('kingsoftTitle'),
+      desc: t('kingsoftDesc'),
+      fields: kingsoftFields,
+      tester: () => window.electronAPI.kingsoftTest(),
+      link: 'https://open.wps.cn/'
+    },
+    {
+      key: 'zentao',
+      icon: <AuthAppIcon logo={logoZentaoUrl} />,
+      title: t('zentaoTitle'),
+      desc: t('zentaoDesc'),
+      fields: zentaoFields,
+      tester: () => window.electronAPI.zentaoTest(),
+      link: zentaoUrl || 'https://www.zentao.net/'
+    }
+  ]
+  const openApp = apps.find((a) => a.key === openKey)
 
   return (
     <>
-      <DocAppCard
-        title={t('feishuTitle')}
-        desc={t('feishuDesc')}
-        configKey="feishu"
-        fields={feishuFields}
-        tester={() => window.electronAPI.feishuTest()}
-      />
-      <DocAppCard
-        title={t('tencentTitle')}
-        desc={t('tencentDesc')}
-        configKey="tencentDocs"
-        fields={tencentFields}
-        tester={() => window.electronAPI.tencentTest()}
-      />
-      <DocAppCard
-        title={t('kingsoftTitle')}
-        desc={t('kingsoftDesc')}
-        configKey="kingsoftDocs"
-        fields={kingsoftFields}
-        tester={() => window.electronAPI.kingsoftTest()}
-      />
+      <Section title={t('authSectionTitle')}>
+        <div className="auth-grid">
+          {apps.map((a) => (
+            <AuthAppCard
+              key={a.key}
+              icon={a.icon}
+              title={a.title}
+              desc={a.desc}
+              bound={bound[a.key] ?? false}
+              link={a.link}
+              linkTip={t('authLinkTip')}
+              onOpen={() => setOpenKey(a.key)}
+          />
+        ))}
+        </div>
+      </Section>
+      {openApp && (
+        <AuthAppModal
+          icon={openApp.icon}
+          title={openApp.title}
+          configKey={openApp.key}
+          fields={openApp.fields}
+          tester={openApp.tester}
+          extra={openApp.key === 'zentao' ? <ZentaoWatchPanel /> : undefined}
+          onClose={() => setOpenKey(null)}
+          onSaved={reload}
+        />
+      )}
+    </>
+  )
+}
+
+/** 服务器配置：研发部报告服务器（HTML 报告打包 zip 上传，地址即上传接口，凭据走 Basic Auth）；与授权页一致的卡片 + 弹窗形态 */
+function ServerSection() {
+  const { t } = useTranslation('settings')
+  const [open, setOpen] = useState(false)
+  /** 绑定状态：上传地址已保存即视为已绑定（用户名/密码选填） */
+  const [bound, setBound] = useState(false)
+  const serverFields = useMemo<DocAppField[]>(
+    () => [
+      { key: 'baseUrl', label: t('serverBaseUrl'), placeholder: t('serverBaseUrlPlaceholder') },
+      { key: 'username', label: t('serverUsername'), placeholder: t('serverUsername') },
+      { key: 'password', label: t('serverPassword'), placeholder: '********', secret: true }
+    ],
+    [t]
+  )
+  const icon = (
+    <span className="auth-app-icon ic-server">
+      <ServerGlyph />
+    </span>
+  )
+
+  const reload = () => {
+    window.electronAPI.getConfig().then((cfg) => {
+      const f = (cfg.reportServer ?? {}) as Record<string, string | undefined>
+      setBound(!!(f.baseUrl ?? '').trim())
+    })
+  }
+  useEffect(() => {
+    reload()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  return (
+    <>
+      <Section title={t('serverSectionTitle')} desc={t('serverSectionDesc')}>
+        <div className="auth-grid">
+          <AuthAppCard
+            icon={icon}
+            title={t('serverTitle')}
+            desc={t('serverDesc')}
+            bound={bound}
+            onOpen={() => setOpen(true)}
+          />
+        </div>
+      </Section>
+      {open && (
+        <AuthAppModal
+          icon={icon}
+          title={t('serverTitle')}
+          configKey="reportServer"
+          fields={serverFields}
+          tester={() => window.electronAPI.reportServerTest()}
+          onClose={() => setOpen(false)}
+          onSaved={reload}
+        />
+      )}
     </>
   )
 }
@@ -1563,7 +1977,8 @@ function AuthSection() {
 function BrowserSection() {
   const { t } = useTranslation('settings')
   const [url, setUrl] = useState('')
-  /** AI 任务默认浏览器：builtin = 内置浏览器（可自动采集）；system = 系统浏览器（仅打开浏览） */
+  /** AI 任务默认浏览器：builtin = 内置浏览器；system = 系统浏览器。仅决定打开开发页面/报告的方式，
+   *  自动走查采集标注始终走内置浏览器（需要 DOM/截图能力，系统浏览器无法采集） */
   const [browser, setBrowser] = useState<'builtin' | 'system'>('builtin')
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [clearing, setClearing] = useState(false)
@@ -1682,6 +2097,19 @@ const aboutSpriteReadyPromise = new Promise<void>((resolve) => {
   img.src = aboutLogoSpriteUrl
 })
 
+/** 关于页功能亮点图标（参考稿裁切素材：3D 渐变方块图标，顺序与语言包 aboutFeats 一一对应） */
+const ABOUT_FEAT_ICONS = [
+  aboutFeatImportUrl,
+  aboutFeatDevUrl,
+  aboutFeatCompareUrl,
+  aboutFeatAiUrl,
+  aboutFeatAnnotateUrl,
+  aboutFeatReportUrl,
+  aboutFeatWorkflowUrl,
+  aboutFeatLocalUrl,
+  aboutFeatAssistantUrl
+]
+
 /** 关于应用 */
 function AboutSection() {
   const { t } = useTranslation('settings')
@@ -1691,36 +2119,65 @@ function AboutSection() {
     void aboutSpriteReadyPromise.then(() => setSpriteOn(aboutSpriteReady))
   }, [])
   return (
-    <Section>
+    <>
+      {/* 顶部横幅：独立成卡（与应用内其他 rv2-hero 横幅同构），整幅海报插画打底（浅/深双版随主题切换），
+          左侧白色浮层承载 Logo / 名称 / 简介 */}
       <div className="about-hero">
-        {/* Logo：垫底层为内联 data URL 首帧（零网络零解码等待，瞬间呈现），雪碧图仅作悬停动效上层，任何时刻都不空白 */}
-        <div className="about-logo" role="img" aria-label={t('aboutAlt')}>
-          <div className="about-logo-frame" style={{ backgroundImage: `url(${aboutLogoFrameUrl})` }} />
-          {spriteOn && <div className="about-logo-sprite" style={{ backgroundImage: `url(${aboutLogoSpriteUrl})` }} />}
-        </div>
-        <div className="about-info">
-          <div className="about-name-row">
-            <span className="about-name">{t('appName')}</span>
-            <span className="about-ver-tag">v{pkg.version}</span>
+        <div className="about-hero-card">
+          {/* Logo：垫底层为内联 data URL 首帧（零网络零解码等待，瞬间呈现），雪碧图仅作悬停动效上层，任何时刻都不空白 */}
+          <div className="about-logo" role="img" aria-label={t('aboutAlt')}>
+            <div className="about-logo-frame" style={{ backgroundImage: `url(${aboutLogoFrameUrl})` }} />
+            {spriteOn && <div className="about-logo-sprite" style={{ backgroundImage: `url(${aboutLogoSpriteUrl})` }} />}
           </div>
-          <p className="settings-desc about-desc">
-            {t('aboutDesc')}
-          </p>
+          <div className="about-info">
+            <div className="about-name-row">
+              <span className="about-name">{t('appName')}</span>
+              <span className="about-ver-tag">v{pkg.version}</span>
+            </div>
+            <p className="settings-desc about-desc">
+              {t('aboutDesc')}
+            </p>
+          </div>
         </div>
       </div>
-      <div className="about-meta">
-        <div className="about-meta-line">
-          <span className="about-meta-label">{t('author')}</span>
-          <a className="settings-link" href="https://quweijia.is-a.dev/" target="_blank" rel="noreferrer" draggable={false}>
-            Vic Qu ↗
-          </a>
+      <Section>
+        {/* 功能亮点：参考稿卡片网格（3D 图标裁切素材 + 加粗标题 + 灰描述），文案与图标按顺序对应 ABOUT_FEAT_ICONS */}
+        <div className="about-feats-wrap">
+          <div className="about-feats-head">
+            <span className="about-feats-bar" aria-hidden="true" />
+            <b>{t('aboutFeatsTitle')}</b>
+          </div>
+          <div className="about-feats">
+            {(t('aboutFeats', { returnObjects: true }) as Array<{ title: string; desc: string }>).map((f, i) => (
+              <div className="about-feat" key={f.title}>
+                <span className="about-feat-ic" aria-hidden="true">
+                  <img src={ABOUT_FEAT_ICONS[i]} alt="" draggable={false} />
+                </span>
+                <div className="about-feat-body">
+                  <b className="about-feat-title">{f.title}</b>
+                  <p className="about-feat-desc">{f.desc}</p>
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
-        <div className="about-meta-line">
-          <span className="about-meta-label">{t('techStack')}</span>
-          <span>Electron · React · TypeScript · Dexie</span>
+      </Section>
+      {/* 作者 / 技术栈：独立成卡，与功能亮点分区相互隔离 */}
+      <Section>
+        <div>
+          <div className="about-meta-line">
+            <span className="about-meta-label">{t('author')}</span>
+            <a className="settings-link" href="https://quweijia.is-a.dev/" target="_blank" rel="noreferrer" draggable={false}>
+              Vic Qu ↗
+            </a>
+          </div>
+          <div className="about-meta-line">
+            <span className="about-meta-label">{t('techStack')}</span>
+            <span>Electron · React · TypeScript · Dexie</span>
+          </div>
         </div>
-      </div>
-    </Section>
+      </Section>
+    </>
   )
 }
 
@@ -1738,8 +2195,11 @@ function AssistantSection() {
       setVisible((cfg.aiAssistantVisible as boolean | undefined) ?? true)
       const size = Number(cfg.aiAssistantFabSize)
       setFabSize(Number.isFinite(size) && size >= 36 && size <= 96 ? size : 44)
-      setModelId((cfg.aiAssistantModelId as string | undefined) ?? '')
-      setModels(((cfg.aiModels as AIModel[] | undefined) ?? []).filter((m) => m.id))
+      // 助手专用模型下拉：已停用的模型不显示；已选模型被停用时回退为跟随默认
+      const modelList = ((cfg.aiModels as AIModel[] | undefined) ?? []).filter((m) => m.id && m.enabled !== false)
+      setModels(modelList)
+      const savedId = (cfg.aiAssistantModelId as string | undefined) ?? ''
+      setModelId(savedId && modelList.some((m) => m.id === savedId) ? savedId : '')
       setDefId((cfg.aiDefaultModelId as string | undefined) ?? '')
     })
   }, [])
@@ -1828,26 +2288,38 @@ function AssistantSection() {
 export default function Settings() {
   const { t } = useTranslation('settings')
   const navigate = useNavigate()
-  const location = useLocation()
   const { tab } = useSettingsStore()
+  // 报告服务器卡片仅走查模式展示（原独立分区 hiddenInProduct 语义保持不变）
+  const productMode = useProductModeStore((s) => s.enabled)
 
-  /** 来源页名称（顶栏设置按钮导航时写入），顶部返回标题跟随显示 */
-  const from = (location.state as { from?: string } | null)?.from ?? t('pageList')
   const goBack = () => {
-    if (window.history.length > 1) navigate(-1)
-    else navigate('/')
+    // 设计规范功能已关闭时不再退回规范页，直接回最近访问
+    void window.electronAPI.getConfig().then((cfg) => {
+      let prev = ''
+      try {
+        prev = sessionStorage.getItem('app-prev-path') ?? ''
+      } catch {
+        prev = ''
+      }
+      if (cfg.specMenuEnabled === false && (prev === '/specs' || prev.startsWith('/specs/'))) {
+        navigate('/recent')
+        return
+      }
+      if (window.history.length > 1) navigate(-1)
+      else navigate('/')
+    })
   }
 
   return (
     <div className="page">
       <div className="page-header">
         <div className="settings-head-left">
-          <button type="button" className="settings-close" title={t('backTo', { from })} onClick={goBack}>
+          <button type="button" className="settings-close" title={t('backTo')} onClick={goBack}>
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
               <path d="M15 18l-6-6 6-6" />
             </svg>
           </button>
-          <h1>{t('backTo', { from })}</h1>
+          <h1>{t('backTo')}</h1>
         </div>
       </div>
 
@@ -1862,7 +2334,13 @@ export default function Settings() {
       )}
       {tab === 'mcp' && <McpSection />}
       {tab === 'skills' && <SkillsSection />}
-      {tab === 'auth' && <AuthSection />}
+      {/* 应用授权 + 报告服务器同页（服务器卡片仅走查模式展示）；兼容旧存储的 tab='server' */}
+      {(tab === 'auth' || tab === 'server') && (
+        <>
+          <AuthSection />
+          {!productMode && <ServerSection />}
+        </>
+      )}
       {tab === 'browser' && <BrowserSection />}
       {tab === 'about' && <AboutSection />}
     </div>

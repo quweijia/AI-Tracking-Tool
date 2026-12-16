@@ -18,6 +18,8 @@ interface Props {
   title?: string
   /** 弹层底部附加区块（如「新建项目」快捷入口），点击后关闭弹层（用于打开新建弹窗等场景） */
   footer?: ReactNode
+  /** 弹层顶部显示搜索框（选项过多时由调用方按数量开启，如 >7 项） */
+  searchable?: boolean
 }
 
 /**
@@ -25,9 +27,10 @@ interface Props {
  * 替代 macOS 原生 select 菜单，风格与整体 UI 一致；
  * 弹层用 fixed 定位，避免被抽屉/弹窗的 overflow 裁剪，空间不足时自动向上翻转。
  */
-export default function USelect({ value, onChange, options, className, disabled, placeholder, title, footer }: Props) {
+export default function USelect({ value, onChange, options, className, disabled, placeholder, title, footer, searchable }: Props) {
   const { t } = useTranslation('uSelect')
   const [open, setOpen] = useState(false)
+  const [query, setQuery] = useState('')
   const [pos, setPos] = useState<{ left: number; top: number; minWidth: number; up: boolean } | null>(null)
   const wrapRef = useRef<HTMLSpanElement>(null)
   const btnRef = useRef<HTMLButtonElement>(null)
@@ -35,7 +38,12 @@ export default function USelect({ value, onChange, options, className, disabled,
 
   const current = options.find((o) => o.value === value)
 
+  // 搜索过滤：仅 searchable 弹层生效，按 label 不区分大小写包含匹配
+  const kw = query.trim().toLowerCase()
+  const visibleOptions = kw ? options.filter((o) => o.label.toLowerCase().includes(kw)) : options
+
   const openPop = () => {
+    setQuery('')
     const r = btnRef.current?.getBoundingClientRect()
     if (!r) return
     // 300 ≈ 弹层 max-height 270 + footer 高度，保证带 footer 时不溢出视口
@@ -127,8 +135,17 @@ export default function USelect({ value, onChange, options, className, disabled,
             ...(pos.up ? { transform: 'translateY(-100%)' } : null)
           }}
         >
+          {searchable && (
+            <input
+              className="u-select-search"
+              autoFocus
+              placeholder={t('searchPlaceholder')}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          )}
           <div className="u-select-list">
-          {options.map((o) => (
+          {visibleOptions.map((o) => (
             <button
               key={o.value}
               type="button"
@@ -148,6 +165,7 @@ export default function USelect({ value, onChange, options, className, disabled,
               )}
             </button>
           ))}
+          {visibleOptions.length === 0 && <div className="u-select-empty">{t('noMatch')}</div>}
           </div>
           {/* footer 点击后收起弹层。必须用 onClick：若在 mousedown 阶段卸载弹层，
               后续 click 事件因目标元素已移除 DOM 而不会派发，内部「新建项目」按钮

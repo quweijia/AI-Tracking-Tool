@@ -46,6 +46,62 @@ export default {
   aiDoneWithCount: 'AI 识别完成：{{n}} 条候选，请在问题清单中逐条审核',
   aiDoneNoDiff: 'AI 识别完成：未发现明显差异',
   close: '关闭',
+  /** 对比组管理栏（多组 UI&开发截图对比） */
+  addGroup: '新增对比组',
+  addGroupTip: '新建一组 UI 与开发截图对比',
+  renameGroup: '重命名组',
+  deleteGroup: '删除本组',
+  groupDefaultName: '对比组{{n}}',
+  groupDeleteConfirm:
+    '删除后「{{name}}」的双图、标注与 AI 走查记录将一并清除，对比组进入回收站（可还原）。确认删除吗？',
+  aiInterruptedSwitch: '已终止本组 AI 识别',
+  /** 新增对比组弹窗 */
+  groupCreateTitle: '新增对比组',
+  groupCreateDesc: '一组 = 1 张设计稿（UI 稿）+ 1 张开发截图（页面快照）；组间标注与 AI 走查结果互相隔离。',
+  groupNameLabel: '组名',
+  groupNamePlaceholder: '例如：登录页、首页弹窗、个人中心',
+  groupPlatformLabel: '端类型',
+  groupDesignLabel: '设计稿（UI 稿）',
+  groupShotLabel: '开发截图（页面快照）',
+  groupChooseImage: '选择图片',
+  groupChangeImage: '替换图片',
+  /** 新增对比组弹窗：图片位支持拖拽/粘贴上传 */
+  groupUploadHint: '支持拖拽图片到此处，或点选后 ⌘/Ctrl+V 粘贴',
+  groupPasteFailed: '图片保存失败，仅支持 PNG / JPG / WebP',
+  /** 图片位右上角移除按钮 */
+  groupRemoveImage: '移除图片',
+  /** 组标签右键菜单 */
+  ctxMenuRename: '重命名',
+  ctxMenuEditImages: '修改图片',
+  ctxMenuDelete: '删除本组',
+  /** auto 组右键菜单「编辑链接」+ 自动走查域新增/编辑组弹窗（录链接不传图） */
+  ctxMenuEditLinks: '编辑链接',
+  autoCreateTitle: '新增对比组（自动走查）',
+  autoCreateDesc: '输入 Figma 画板链接与开发页面链接，创建一组自动走查；组间走查结果与链接互相隔离。',
+  autoFigmaLabel: 'Figma 链接',
+  autoFigmaPlaceholder: '粘贴 Figma 画板链接（https://www.figma.com/...）',
+  autoDevLabel: '开发链接',
+  autoDevPlaceholder: '粘贴开发环境页面 URL（http://...）',
+  autoNeedFigma: '请填写 Figma 画板链接',
+  autoNeedDev: '请填写开发页面 URL',
+  editLinksTitle: '编辑「{{name}}」的链接',
+  /** 修改对比组图片弹窗（标题带组名） */
+  editImagesTitle: '修改「{{name}}」的图片',
+  groupSavedToast: '对比组图片已更新',
+  groupNeedName: '请填写组名',
+  groupNeedImages: '请选择设计稿与开发截图',
+  groupCreating: '创建中...',
+  groupCreateBtn: '创建对比组',
+  groupCreatedToast: '对比组「{{name}}」已创建',
+  /** 页面已被删除时的工作台空态 */
+  pageGone: '页面不存在或已删除',
+  /** 组全部删除后的组栏空态 */
+  noGroupsTip: '本页暂无对比组，可从回收站还原，或新增一组',
+  /** 重命名对比组弹窗 */
+  groupRenameTitle: '重命名对比组',
+  groupRenameNameRequired: '请填写组名',
+  groupRenameDuplicate: '组名已存在',
+  groupRenameSave: '保存',
   /** 识别进行中再次点击的确认弹窗 */
   aiRunningDialogTitle: 'AI 识别进行中',
   aiRunningDialogDesc: '当前页面已有识别任务正在进行，可以继续等待结果、中断当前任务，或中断后重新开始一次新的识别。',
@@ -85,6 +141,8 @@ export default {
   reuploadDesignTitle: '重新选择设计稿图片',
   reuploadShotTitle: '重新选择开发截图',
   reupload: '重新上传',
+  uploadDesignEmpty: '上传设计稿图片',
+  uploadShotEmpty: '上传开发截图',
   undo: '撤销',
   redo: '重做',
   toolbarHintSuffix: '；按住已有标注可拖动移动位置，松开后弹出详情',
@@ -104,5 +162,20 @@ export default {
   reupDesignFigmaFail: 'Figma 设计稿读取失败',
   cancel: '取消',
   startWalkthrough: '开始走查',
-  walkWithoutSkill: '不使用 Skill 进行走查'
+  walkWithoutSkill: '不使用 Skill 进行走查',
+  /** 定点 AI 分析（按手动标注区域框校验） */
+  toolRegion: 'AI 定点区',
+  toolRegionHint: 'AI 特定走查区域：框选需要 AI 重点对比校验的范围，可画多个；双击区域框可填写备注',
+  skillPickTargeted: '根据手动标注区域进行对比走查',
+  skillPickTargetedHint: '按画板上框选的全部 AI 定点区进行走查（共 {{n}} 个），不检查区域外内容',
+  skillPickSkillsTitle: '走查技能',
+  startTargeted: '开始定点分析（{{n}} 个区域）',
+  regionNeedFirst: '请先框选需要分析的区域',
+  regionDeleteCascade: '该区域已有 {{n}} 条定点分析结果，删除区域框将一并删除，是否继续？',
+  regionDone: '定点分析完成：{{total}} 个区域，发现 {{n}} 个问题',
+  regionDoneWithFail: '定点分析完成：{{ok}} 个区域成功（发现 {{n}} 个问题），{{failed}} 个区域失败，可在画布区域框上点击「重试」',
+  regionInterrupted: '定点分析已中断',
+  regionRunningBlock: '已有定点分析正在进行中，请等待完成',
+  regionNeedImages: '请先上传设计稿与开发截图',
+  regionProgress: '定点分析中 {{done}}/{{total}}'
 }

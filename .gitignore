@@ -27,3 +27,15 @@ docs/
 debug-dev-shot-repeat.md
 Electron转Web迁移评估报告.md
 Web版独立开发方案.md
+
+# —— v3.0.0 发版决定不入库的本地内容 ——
+# Web 版部署配套（部署脚本 / 反代配置 / 共享标注代码 / 官网页面）
+/Caddyfile
+/docker-compose.yml
+/deploy.sh
+/Web版部署文档.md
+/shared/
+/官网/
+# 视频素材（Logo 动画、产品介绍）
+/video/
+/视序-产品介绍.mp4

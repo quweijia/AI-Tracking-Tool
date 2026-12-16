@@ -1,8 +1,8 @@
-import { execFile, execFileSync, spawn, type ChildProcess } from 'child_process'
+import { execFile } from 'child_process'
 import { mkdtempSync, rmSync, appendFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
-import { app, BrowserWindow, ipcMain, nativeImage, screen, shell, systemPreferences } from 'electron'
+import { app, BrowserWindow, desktopCapturer, ipcMain, nativeImage, screen, shell, systemPreferences } from 'electron'
 import type { NativeImage, Rectangle } from 'electron'
 
 /** 截图诊断日志文件（写入 userData 目录，崩溃时仍可查阅） */
@@ -284,48 +284,71 @@ function makeTempDir(): string {
 }
 
 /**
+ * 跨平台抓取指定显示器画面（物理像素 NativeImage）。
+ * - macOS：走系统 screencapture CLI——desktopCapturer 在 macOS + Electron 33 环境下
+ *   反复触发线程池 CHECK 原生崩溃（NOTREACHED 闪退），彻底绕开；
+ * - Windows / Linux：无 screencapture CLI（osascript 也不存在），走 desktopCapturer
+ *   （该崩溃仅见于 macOS）。thumbnailSize 传物理像素（bounds × scaleFactor）以获得
+ *   原生分辨率，与 macOS screencapture 输出一致；源与显示器按 display_id 匹配。
+ */
+async function captureDisplayImage(bounds: Rectangle): Promise<NativeImage> {
+  if (process.platform === 'darwin') {
+    const dir = makeTempDir()
+    const file = join(dir, 'screen.png')
+    try {
+      await runScreencapture(bounds, file)
+      const img = nativeImage.createFromPath(file)
+      if (img.isEmpty()) throw new Error('screencapture 输出为空图像')
+      return img
+    } finally {
+      try {
+        rmSync(dir, { recursive: true, force: true })
+      } catch {
+        // 清理失败忽略
+      }
+    }
+  }
+  const display = screen
+    .getAllDisplays()
+    .find(
+      (d) =>
+        d.bounds.x === bounds.x &&
+        d.bounds.y === bounds.y &&
+        d.bounds.width === bounds.width &&
+        d.bounds.height === bounds.height
+    )
+  const sf = display?.scaleFactor ?? 1
+  const sources = await desktopCapturer.getSources({
+    types: ['screen'],
+    thumbnailSize: { width: Math.round(bounds.width * sf), height: Math.round(bounds.height * sf) }
+  })
+  if (!sources.length) throw new Error('desktopCapturer 未返回屏幕源')
+  const matched =
+    (display && sources.find((s) => s.display_id === String(display.id))) || sources[0]
+  const img = matched.thumbnail
+  if (img.isEmpty()) throw new Error('desktopCapturer 返回空图像')
+  return img
+}
+
+/**
  * 屏幕缩略图（选择器用）：返回 JPEG dataURL，失败返回 ''。
- * 改用系统 screencapture CLI：desktopCapturer 在 macOS + Electron 33 环境下
- * 反复触发线程池 CHECK 原生崩溃（NOTREACHED 闪退），彻底绕开。
  */
 async function captureDisplayThumbnail(bounds: Rectangle): Promise<string> {
-  const dir = makeTempDir()
-  const file = join(dir, 'thumb.png')
   try {
-    await runScreencapture(bounds, file)
-    const img = nativeImage.createFromPath(file)
-    if (img.isEmpty()) return ''
+    const img = await captureDisplayImage(bounds)
     const resized = img.getSize().width > 640 ? img.resize({ width: 640 }) : img
     return 'data:image/jpeg;base64,' + resized.toJPEG(70).toString('base64')
   } catch (err) {
     console.warn('[CAPTURE] 屏幕缩略图抓取失败:', err)
     return ''
-  } finally {
-    try {
-      rmSync(dir, { recursive: true, force: true })
-    } catch {
-      // 清理失败忽略
-    }
   }
 }
 
 /**
- * 冻结帧原图（冻结帧用）：物理像素 PNG。
- * 同样走 screencapture CLI，按显示器 bounds 全局坐标截取（Retina 下输出物理分辨率）。
+ * 冻结帧原图（冻结帧用）：物理像素 PNG，按显示器 bounds 全局坐标截取。
  */
 async function captureDisplayFrame(bounds: Rectangle): Promise<NativeImage> {
-  const dir = makeTempDir()
-  const file = join(dir, 'freeze.png')
-  try {
-    await runScreencapture(bounds, file)
-    return nativeImage.createFromPath(file)
-  } finally {
-    try {
-      rmSync(dir, { recursive: true, force: true })
-    } catch {
-      // 清理失败忽略
-    }
-  }
+  return captureDisplayImage(bounds)
 }
 
 /** 显示屏幕选择器窗口（多显示器时调用），用户点击目标屏后返回 Display；取消返回 null */

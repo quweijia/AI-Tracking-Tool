@@ -1,6 +1,6 @@
 /** Fallback namespace (defaultNS); per-page strings live in their own namespaces */
 export default {
-  appName: 'AI Walkthrough',
+  appName: 'ShiXu - AI Walkthrough Workbench',
   cancel: 'Cancel',
   confirm: 'OK',
   confirmAction: 'Confirm action',

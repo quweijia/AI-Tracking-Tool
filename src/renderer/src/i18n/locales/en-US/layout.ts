@@ -1,6 +1,9 @@
 /** Layout frame strings (topbar / sidebar / global dialogs) */
 export default {
-  appName: 'AI Walkthrough',
+  appName: 'ShiXu - AI Walkthrough Workbench',
+  // Topbar title: brand + subtitle
+  appBrand: 'ShiXu',
+  appSubtitle: 'AI Walkthrough Workbench',
   // Custom window controls
   winClose: 'Close',
   winMinimize: 'Minimize',
@@ -14,7 +17,7 @@ export default {
   navAssistant: 'AI Assistant',
   navMcp: 'MCP Manager',
   navSkills: 'SkillHub',
-  navAuth: 'App Authorization',
+  navAuth: 'Integrations',
   navBrowser: 'Browser Manager',
   navAbout: 'About',
   // Sidebar
@@ -25,11 +28,11 @@ export default {
   navReports: 'Reports',
   navTrash: 'Trash',
   // Product mode (phase 1: title / menu / placeholder page)
-  productAppName: 'Product Annotation Tool',
+  productAppName: 'Product Annotation Workspace',
   navProductAnnotation: 'Product Annotation',
   productHomeEmpty: 'Product annotation is coming soon.',
-  switchToProduct: 'Switch to Product Annotation',
-  switchToWalk: 'Switch to AI Walkthrough',
+  switchToProduct: 'Switch to Product Annotation Workspace',
+  switchToWalk: 'Switch to AI Walkthrough Workbench',
   treeCollapse: 'Collapse',
   treeExpand: 'Expand',
   emptyProjects: 'No projects yet',

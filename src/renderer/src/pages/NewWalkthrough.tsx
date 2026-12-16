@@ -1,6 +1,6 @@
 import { useLiveQuery } from 'dexie-react-hooks'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { db, genId, bySort, Platform, PLATFORM_LABELS, Folder } from '../db'
 import DevBrowser, { type DevBrowserHandle } from '../components/DevBrowser'
@@ -136,6 +136,47 @@ export default function NewWalkthrough() {
     else setScreenshot(result)
   }
 
+  /** 拖拽悬停中的上传位（design / screenshot），用于高亮边框 */
+  const [dragTarget, setDragTarget] = useState<'' | 'design' | 'screenshot'>('')
+
+  /** 粘贴图片落到指定上传位：dataUrl 经 saveDataUrl 落盘 images/ 换取 relativePath（与选择图片同契约） */
+  const applyPastedImage = async (target: 'design' | 'screenshot', dataUrl: string) => {
+    try {
+      const relativePath = await window.electronAPI.saveDataUrl(dataUrl)
+      if (target === 'design') setDesign({ relativePath, dataUrl })
+      else setScreenshot({ relativePath, dataUrl })
+    } catch {
+      setCaptureErr(t('pasteFailed'))
+    }
+  }
+
+  /** 上传区粘贴：剪贴板中的图片项 → dataURL，填充对应上传位（点选上传区聚焦后 Cmd/Ctrl+V 触发） */
+  const handleBoxPaste = (e: ClipboardEvent<HTMLDivElement>, target: 'design' | 'screenshot') => {
+    const item = Array.from(e.clipboardData?.items ?? []).find((it) => it.type.startsWith('image/'))
+    if (!item) return
+    e.preventDefault()
+    const file = item.getAsFile()
+    if (!file) return
+    const reader = new FileReader()
+    reader.onload = () => {
+      if (typeof reader.result === 'string') void applyPastedImage(target, reader.result)
+    }
+    reader.readAsDataURL(file)
+  }
+
+  /** 上传区拖拽放下：取首个图片文件 → dataURL，与粘贴共用同一落盘管线 */
+  const handleBoxDrop = (e: DragEvent<HTMLDivElement>, target: 'design' | 'screenshot') => {
+    e.preventDefault()
+    setDragTarget('')
+    const file = Array.from(e.dataTransfer?.files ?? []).find((f) => f.type.startsWith('image/'))
+    if (!file) return
+    const reader = new FileReader()
+    reader.onload = () => {
+      if (typeof reader.result === 'string') void applyPastedImage(target, reader.result)
+    }
+    reader.readAsDataURL(file)
+  }
+
   /* ===== 自动采集（选择图片按钮右侧）===== */
   const devRef = useRef<DevBrowserHandle | null>(null)
   /** Figma 自动采集成功时记录画板尺寸，供开发 URL 采集对齐视口宽与整页基准高 */
@@ -236,6 +277,7 @@ export default function NewWalkthrough() {
     return db.pages
       .filter(
         (p) =>
+          !p.deletedAt && // 回收站软删页面不占用名称（同名页面可再建；回收站行删除时自动加序号后缀）
           p.projectId === effectiveProjectId &&
           (p.folderId ?? '') === (folderId || '') &&
           p.pageName === t
@@ -270,7 +312,9 @@ export default function NewWalkthrough() {
       status: 'reviewing',
       createdAt: Date.now()
     })
-    navigate(`/project/${effectiveProjectId}/page/${pageId}`)
+    // 仅填 Figma 链接 + 开发 URL（未上传双图）：直达自动走查并自动发起，免二次点击「开始走查」
+    const autoWalk = design === null && screenshot === null && !!normalizedUrl && !!normalizedDev
+    navigate(`/project/${effectiveProjectId}/page/${pageId}${autoWalk ? '?view=auto&autostart=1' : ''}`)
   }
 
   return (
@@ -389,7 +433,20 @@ export default function NewWalkthrough() {
         />
 
         <div className="upload-row">
-          <div className="upload-box">
+          <div
+            className={`upload-box${dragTarget === 'design' ? ' dragover' : ''}`}
+            tabIndex={0}
+            onPaste={(e) => handleBoxPaste(e, 'design')}
+            onDragOver={(e) => {
+              e.preventDefault()
+              setDragTarget('design')
+            }}
+            onDragLeave={(e) => {
+              // 只在真正拖出上传区时清除高亮（划过内部子元素会触发 dragleave，按 relatedTarget 过滤）
+              if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragTarget('')
+            }}
+            onDrop={(e) => handleBoxDrop(e, 'design')}
+          >
             <p className="field-label">{t('designLabel')}</p>
             <div className="upload-actions">
               <button className="btn-primary" onClick={() => pickImage('design')}>
@@ -405,14 +462,31 @@ export default function NewWalkthrough() {
                 {figmaBusy ? t('capturing') : t('captureFromFigma')}
               </button>
             </div>
+            <span className="upload-hint">{t('uploadHint')}</span>
             {design && (
               <div className="image-preview">
                 <img src={design.dataUrl} alt={t('designAlt')} />
                 <span className="ok-label">{t('uploaded')}</span>
+                <button type="button" className="preview-del" title={t('removeImage')} onClick={() => setDesign(null)}>
+                  ×
+                </button>
               </div>
             )}
           </div>
-          <div className="upload-box">
+          <div
+            className={`upload-box${dragTarget === 'screenshot' ? ' dragover' : ''}`}
+            tabIndex={0}
+            onPaste={(e) => handleBoxPaste(e, 'screenshot')}
+            onDragOver={(e) => {
+              e.preventDefault()
+              setDragTarget('screenshot')
+            }}
+            onDragLeave={(e) => {
+              // 只在真正拖出上传区时清除高亮（划过内部子元素会触发 dragleave，按 relatedTarget 过滤）
+              if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragTarget('')
+            }}
+            onDrop={(e) => handleBoxDrop(e, 'screenshot')}
+          >
             <p className="field-label">{t('screenshotLabel')}</p>
             <div className="upload-actions">
               <button className="btn-primary" onClick={() => pickImage('screenshot')}>
@@ -428,10 +502,14 @@ export default function NewWalkthrough() {
                 {devBusy ? t('capturing') : t('captureFromDev')}
               </button>
             </div>
+            <span className="upload-hint">{t('uploadHint')}</span>
             {screenshot && (
               <div className="image-preview">
                 <img src={screenshot.dataUrl} alt={t('screenshotAlt')} />
                 <span className="ok-label">{t('uploaded')}</span>
+                <button type="button" className="preview-del" title={t('removeImage')} onClick={() => setScreenshot(null)}>
+                  ×
+                </button>
               </div>
             )}
           </div>

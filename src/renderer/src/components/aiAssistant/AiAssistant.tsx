@@ -105,8 +105,8 @@ export default function AiAssistant() {
       void window.electronAPI
         .getConfig()
         .then((cfg) => {
-          const list = ((cfg.aiModels as { id: string; name?: string }[] | undefined) ?? [])
-            .filter((m) => m.id)
+          const list = ((cfg.aiModels as { id: string; name?: string; enabled?: boolean }[] | undefined) ?? [])
+            .filter((m) => m.id && m.enabled !== false)
             .map((m) => ({ id: m.id, name: m.name || m.id }))
           setModels(list)
           const saved = cfg.aiAssistantModelId as string | undefined
@@ -122,11 +122,13 @@ export default function AiAssistant() {
     return () => window.removeEventListener('ai-assistant-config-change', reloadModels)
   }, [])
 
-  /** 解析当前生效模型：面板选择优先 → 助手专用配置 → 全局默认 → 首个（与设置页回退链一致） */
+  /** 解析当前生效模型：面板选择优先 → 助手专用配置 → 全局默认 → 首个启用模型（已停用模型不参与） */
   const resolveModelId = async (): Promise<string> => {
     try {
       const cfg = await window.electronAPI.getConfig()
-      const list = ((cfg.aiModels as { id: string }[] | undefined) ?? []).filter((m) => m.id)
+      const list = ((cfg.aiModels as { id: string; enabled?: boolean }[] | undefined) ?? []).filter(
+        (m) => m.id && m.enabled !== false
+      )
       if (!list.length) return ''
       const preferred =
         selModelId ||

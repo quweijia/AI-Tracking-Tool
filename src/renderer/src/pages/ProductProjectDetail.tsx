@@ -1792,7 +1792,7 @@ export default function ProductProjectDetail() {
                   // macOS 录屏权限未授权：弹出 TRAE CN 风格权限引导
                   showScreenPermissionGuide()
                 } else if (result && !result.ok && result.reason === 'error') {
-                  alert(t('captureScreenError', '截图失败，请确保已授予屏幕录制权限'))
+                  alert(t('captureScreenError', '截图失败，请重试'))
                   setShowNewPageSource(false)
                 }
                 // cancelled 或 busy：静默关闭弹窗

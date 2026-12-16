@@ -1,8 +1,9 @@
 /**
- * 分层误差计算（v3 旁路：容器/控件两级 × 位置/尺寸两维）：
+ * 分层误差计算（v3 旁路：容器/控件两级 × 位置/尺寸/样式三维）：
  * - 容器 → 模块级（modulePosTol / moduleSizeTol），超容差一律 absorbed（吸收，不扣分）
  * - 控件/文本 → 元素级（elementPosTol / elementSizeTol），超容差 reported（计扣分）
  * - text 节点与 adaptable 容器跳过尺寸维
+ * - 样式维：结构化 diff（颜色/字号/间距/圆角等）按 severity 折算扣分（weightStyle），元素级语义上报
  * - reported 扣分 = weightLevel × weightDim × min(ratio,3) × 2；总分 = clamp(100 − Σ, 0, 100)
  * 纯旁路：不改现有 computeDiffs 输出，仅在 CompareResult.layered 追加返回。
  */
@@ -12,7 +13,8 @@ import type {
   LayeredErrorItem,
   LayeredRunSummary,
   LayeredToleranceConfig,
-  MatchPair
+  MatchPair,
+  StyleDiff
 } from '../shared/types'
 import { classifyPair } from './classify'
 
@@ -25,7 +27,7 @@ const MAX_ITEMS = 200
 const round2 = (v: number): number => Math.round(v * 100) / 100
 const clamp01 = (v: number): number => Math.max(0, Math.min(1, v))
 
-const DIM_LABEL: Record<ErrorDim, string> = { position: '位置', size: '尺寸' }
+const DIM_LABEL: Record<ErrorDim, string> = { position: '位置', size: '尺寸', style: '样式' }
 const LEVEL_LABEL: Record<ErrorLevel, string> = { module: '模块级', element: '元素级' }
 const KIND_LABEL: Record<string, string> = { container: '容器', control: '控件', text: '文本' }
 
@@ -45,15 +47,28 @@ function normRect(
   }
 }
 
-/** 计算全部匹配对的分层误差旁路结果 */
+/** 匹配对上下文（样式维条目按 domPath / figmaNodeId 反查归属） */
+interface PairCtx {
+  level: ErrorLevel
+  nodeKind: LayeredErrorItem['node']['nodeKind']
+  adaptable: boolean
+  name: string
+  dom: MatchPair['dom']
+}
+
+/** 计算全部匹配对的分层误差旁路结果（diffs 为结构化样式差异，纳入样式维扣分） */
 export function computeLayered(
   pairs: MatchPair[],
   cfg: LayeredToleranceConfig,
-  viewport: { width: number; height: number }
+  viewport: { width: number; height: number },
+  diffs: StyleDiff[] = []
 ): LayeredRunSummary {
   const items: LayeredErrorItem[] = []
   let moduleAbsorbed = 0
   let elementReported = 0
+  let styleReported = 0
+  const ctxByPath = new Map<string, PairCtx>()
+  const ctxByNodeId = new Map<string, PairCtx>()
 
   for (const pair of pairs) {
     const d = pair.design
@@ -62,6 +77,9 @@ export function computeLayered(
 
     const { nodeKind, adaptable } = classifyPair(d, m)
     const level: ErrorLevel = nodeKind === 'container' ? 'module' : 'element'
+    const ctx: PairCtx = { level, nodeKind, adaptable, name: d.name || m.name || '元素', dom: m }
+    if (m.domPath) ctxByPath.set(m.domPath, ctx)
+    if (d.figmaNodeId) ctxByNodeId.set(d.figmaNodeId, ctx)
     const posTol = level === 'module' ? cfg.modulePosTol : cfg.elementPosTol
     const sizeTol = level === 'module' ? cfg.moduleSizeTol : cfg.elementSizeTol
 
@@ -121,6 +139,44 @@ export function computeLayered(
     }
   }
 
+  // ===== 样式维：结构化 diff（颜色/字号/字重/间距/圆角等）纳入还原度，按 severity 折算扣分 =====
+  if (cfg.weightStyle > 0) {
+    const sevFactor: Record<LayeredErrorItem['severity'], number> = {
+      major: 1,
+      minor: 0.5,
+      suggestion: 0.25
+    }
+    for (const diff of diffs) {
+      // 反查归属匹配对：domPath 优先，兜底 figmaNodeId；找不到则跳过（不参与评分）
+      const ctx =
+        (diff.domPath ? ctxByPath.get(diff.domPath) : undefined) ??
+        (diff.figmaNodeId ? ctxByNodeId.get(diff.figmaNodeId) : undefined)
+      if (!ctx) continue
+      const weightLevel = ctx.level === 'module' ? cfg.weightModule : cfg.weightElement
+      styleReported += 1
+      items.push({
+        level: ctx.level,
+        dim: 'style',
+        deviation: { dx: 0, dy: 0, dw: 0, dh: 0 },
+        delta: 0,
+        ratio: 0,
+        severity: diff.severity,
+        verdict: 'reported',
+        score: round2(cfg.weightStyle * weightLevel * sevFactor[diff.severity] * 2),
+        adaptable: ctx.adaptable,
+        node: {
+          nodeKind: ctx.nodeKind,
+          designName: ctx.name,
+          figmaNodeId: diff.figmaNodeId,
+          domPath: diff.domPath,
+          rect: normRect(ctx.dom, viewport)
+        },
+        confidence: diff.matchConfidence,
+        description: diff.description
+      })
+    }
+  }
+
   const totalScore = items.reduce((sum, it) => sum + it.score, 0)
   const severityOrder: Record<LayeredErrorItem['severity'], number> = {
     major: 0,
@@ -139,6 +195,7 @@ export function computeLayered(
     score: Math.max(0, round2(100 - totalScore)),
     moduleAbsorbed,
     elementReported,
+    styleReported,
     items: items.slice(0, MAX_ITEMS)
   }
 }

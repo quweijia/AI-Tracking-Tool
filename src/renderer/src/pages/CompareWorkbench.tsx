@@ -1,15 +1,18 @@
 import { useLiveQuery } from 'dexie-react-hooks'
 import { useParams, Link, useSearchParams, useLocation, useNavigate } from 'react-router-dom'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent } from 'react'
 import { useTranslation } from 'react-i18next'
-import { db, genId, recordVisit, touchPage, deleteIssuesCascade, CATEGORY_UNSET, Issue, IssueAttachment, Category, Severity, TargetImage, AnnotationShape, PLATFORM_LABELS, aiAnnotationsToIssues } from '../db'
+import { db, genId, recordVisit, touchPage, deleteIssuesCascade, softDeletePages, softDeleteGroups, ensurePageGroups, ensureAutoGroup, CATEGORY_UNSET, Issue, IssueAttachment, Category, Severity, TargetImage, AnnotationShape, CompareGroup, PLATFORM_LABELS, aiAnnotationsToIssues, isRegion, type WalkthroughPage, type Project, type Folder } from '../db'
 import AnnotationCanvas, { NormalizedRect } from '../components/AnnotationCanvas'
 import AutoWalkPanel from '../components/AutoWalkPanel'
 import EditPageModal from '../components/EditPageModal'
 import BindSpecModal from '../components/BindSpecModal'
 import IssueEditorModal from '../components/IssueEditorModal'
 import IssueDrawer from '../components/IssueDrawer'
+import RegionNoteModal from '../components/RegionNoteModal'
 import { confirmDialog } from '../components/ConfirmDialog'
+import { showToast } from '../components/Toast'
+import { tr } from '../i18n'
 import ReverifyModal from '../components/ReverifyModal'
 import { PlatformBadge } from '../components/PlatformBadge'
 import { useAiTasksStore } from '../stores/aiTasks'
@@ -40,6 +43,8 @@ interface SkillItemLite {
   url?: string
   /** Zip 包导入的指南文档内容 */
   guides?: string[]
+  /** 启用开关：停用后 AI 识别技能选择列表不显示（undefined 视为启用） */
+  enabled?: boolean
 }
 
 /** 绑定规范 icon（规范网格 + 加号） */
@@ -120,6 +125,13 @@ export function ToolIcon({ name }: { name: ToolValue }) {
           <path d="m15 6 3.4-3.4a2.1 2.1 0 1 1 3 3L18 9l.4.4a2.1 2.1 0 1 1-3 3l-3.8-3.8a2.1 2.1 0 1 1 3-3l.4.4Z" />
         </svg>
       )
+    case 'region':
+      return (
+        <svg {...common}>
+          <path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16" />
+          <path d="M12 8.5l.9 2.6 2.6.9-2.6.9-.9 2.6-.9-2.6-2.6-.9 2.6-.9z" fill="currentColor" stroke="none" />
+        </svg>
+      )
   }
 }
 
@@ -169,6 +181,16 @@ function LinkIcon() {
   )
 }
 
+/** 对比组管理栏「新增对比组」图标 */
+function PlusIcon() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M12 5v14" />
+      <path d="M5 12h14" />
+    </svg>
+  )
+}
+
 /** 该标注是否带坐标信息、需要渲染到图上（列表手加的问题无坐标不渲染） */
 const renderOnCanvas = (i: Issue) =>
   i.shape === 'point' ||
@@ -191,33 +213,383 @@ function patFromConfig(cfg: Record<string, unknown>): string {
   return legacy?.pat?.trim() ?? ''
 }
 
+/** 切换对比组时上一组被终止的 AI 任务提示标记（跨组传递，新组挂载时消费一次） */
+const GROUP_AI_INTERRUPT_FLAG = 'group-switch-ai-interrupted'/**
+ * 工作台路由壳：同页只挂一个激活组画板；组 = 页面内实体（CompareGroup），切组不路由跳转。
+ * - 跨页面切换（工作台路由内 pageId 变化）时终止上一页面仍在运行的 AI 任务并标记提示；
+ *   跳往导出报告等页面属于组件卸载，不触发终止（后台任务继续、返回恢复——保持原有行为）
+ * - 以 pageId 为 key 强制重挂载宿主：页面间标注/AI 候选/撤销栈等状态天然隔离
+ */
 export default function CompareWorkbench() {
+  const { projectId, pageId } = useParams<{ projectId: string; pageId: string }>()
+  const prevPageRef = useRef<string | undefined>(undefined)
+  useEffect(() => {
+    const prev = prevPageRef.current
+    prevPageRef.current = pageId
+    if (!prev || !pageId || prev === pageId) return
+    const running = useAiTasksStore
+      .getState()
+      .tasks.filter((t) => t.pageId === prev && t.status === 'running')
+    if (running.length) {
+      running.forEach((t) => useAiTasksStore.getState().interrupt(t.id))
+      sessionStorage.setItem(GROUP_AI_INTERRUPT_FLAG, '1')
+    }
+  }, [pageId, projectId])
+  return <CompareWorkbenchHost key={pageId ?? 'none'} />
+}
+
+/** 组图 dataUrl 模块级缓存（路径 → dataUrl）：切组重挂载时首帧即可取到上次读过的 URL，
+ *  横幅 AI 按钮 / 画布不闪加载态；重新上传后路径变化自然失效 */
+const imageDataUrlCache = new Map<string, string>()
+
+/** 组栏托管的工作台面板 props：组数据与组操作回调由宿主下发 */
+interface WorkbenchPaneProps {
+  /** 当前激活对比组（页面内多组对比的数据边界） */
+  group: CompareGroup
+  /** 本页全部未删对比组（组栏标签） */
+  groups: CompareGroup[]
+  /** 页面 / 项目 / 所在文件夹：宿主持有的跨组稳定数据，切组重挂载时首帧即有值（横幅不闪「...」） */
+  page?: WalkthroughPage
+  project?: Project
+  parentFolder?: Folder
+  /** 设计规范菜单开关：宿主持有（切组不重读 config），设置页「通用」切换后经事件同步 */
+  specMenuOn: boolean
+  onSwitchGroup: (groupId: string) => void
+  onOpenAddGroup: () => void
+  /** 组标签右键菜单动作：作用于被右键的组（不一定是当前激活组） */
+  onOpenRenameGroup: (group: CompareGroup) => void
+  onOpenEditImages: (group: CompareGroup) => void
+  /** auto 组右键「编辑链接」 */
+  onOpenEditLinks: (group: CompareGroup) => void
+  onDeleteGroup: (group: CompareGroup) => void
+  /** auto 域组列表与激活组（自动走查模式专用，与 manual 域完全隔离） */
+  autoGroups: CompareGroup[]
+  autoGroup: CompareGroup | null
+  onSwitchAutoGroup: (groupId: string) => void
+  onOpenAddAutoGroup: () => void
+}
+
+/**
+ * 对比组宿主：一个走查页面内可挂多组「UI 稿 + 开发截图」对比组（CompareGroup），组栏页内切换不路由跳转。
+ * - 进入页面时 ensurePageGroups 幂等迁移默认组（旧数据/新建页面自动补组，存量标注挂默认组）
+ * - 活跃组 state + 组失效回退；切组时终止上一组运行中的 AI 任务并标记提示（新组面板挂载时消费一次）
+ * - 托管组新建 / 重命名 / 删除弹窗；组间标注、AI 候选、撤销栈等状态经 WorkbenchPane key 天然隔离
+ */
+function CompareWorkbenchHost() {
+  const { t } = useTranslation('compareWorkbench')
+  const { projectId, pageId } = useParams<{ projectId: string; pageId: string }>()
+  const navigate = useNavigate()
+  const page = useLiveQuery(() => db.pages.get(pageId!), [pageId])
+  /** 跨组稳定数据：项目 / 页面所在文件夹（横幅返回链接用）；切组只重挂面板，横幅数据不闪空 */
+  const project = useLiveQuery(() => db.projects.get(projectId!), [projectId])
+  const parentFolder = useLiveQuery(
+    () => (page?.folderId ? db.folders.get(page.folderId) : undefined),
+    [page?.folderId]
+  )
+  /** 设计规范菜单开关：宿主持有（切组不重读 config），设置页切换后经 spec-menu-change 事件即时同步 */
+  const [specMenuOn, setSpecMenuOn] = useState(true)
+  useEffect(() => {
+    const refresh = () => {
+      void window.electronAPI.getConfig().then((cfg) => setSpecMenuOn(cfg.specMenuEnabled !== false))
+    }
+    refresh()
+    window.addEventListener('spec-menu-change', refresh)
+    return () => window.removeEventListener('spec-menu-change', refresh)
+  }, [])
+  /** 本页全部未删对比组（按创建时间升序，首个为默认组） */
+  const groups = useLiveQuery(
+    async () =>
+      (await db.compareGroups.where('pageId').equals(pageId!).toArray())
+        .filter((g) => !g.deletedAt)
+        .sort((a, b) => a.createdAt - b.createdAt),
+    [pageId]
+  )
+  const groupList = groups ?? []
+
+  // 默认组幂等迁移：旧页面 / 新建页面首次进入时补默认组（双图复制页面字段，存量标注挂默认组）
+  useEffect(() => {
+    if (page?.id) void ensurePageGroups(page.id)
+  }, [page?.id])
+
+  /** 当前激活组 id；组被删光/失效时回退到第一组 */
+  const [activeGroupId, setActiveGroupId] = useState<string | null>(null)
+  useEffect(() => {
+    if (!groupList.length) return
+    if (!activeGroupId || !groupList.some((g) => g.id === activeGroupId)) {
+      setActiveGroupId(groupList[0].id)
+    }
+  }, [groupList, activeGroupId])
+  const activeGroup = groupList.find((g) => g.id === activeGroupId) ?? null
+
+  // ===== auto 域对比组（自动走查模式专用，与手动标注组完全隔离）：列表 + 激活组 + 幂等默认组 =====
+  const autoGroups = useLiveQuery(
+    async () =>
+      (await db.compareGroups.where('pageId').equals(pageId!).toArray())
+        .filter((g) => !g.deletedAt && g.mode === 'auto')
+        .sort((a, b) => a.createdAt - b.createdAt),
+    [pageId]
+  )
+  const autoGroupList = autoGroups ?? []
+  /** 自动走查模式激活组（与手动域激活组互不影响，切模式各自恢复） */
+  const [activeAutoGroupId, setActiveAutoGroupId] = useState<string | null>(null)
+  useEffect(() => {
+    if (!autoGroupList.length) return
+    if (!activeAutoGroupId || !autoGroupList.some((g) => g.id === activeAutoGroupId)) {
+      setActiveAutoGroupId(autoGroupList[0].id)
+    }
+  }, [autoGroupList, activeAutoGroupId])
+  const activeAutoGroup = autoGroupList.find((g) => g.id === activeAutoGroupId) ?? null
+  // auto 域默认组幂等补建（首次进入页面时；组名/链接复制页面字段）
+  useEffect(() => {
+    if (page?.id) void ensureAutoGroup(page.id)
+  }, [page?.id])
+
+  // 切组（页面内）：终止上一组仍在运行的 AI 任务并标记提示，新组面板挂载时消费一次显示
+  const prevGroupRef = useRef<string | null>(null)
+  useEffect(() => {
+    const prev = prevGroupRef.current
+    prevGroupRef.current = activeGroupId
+    if (!prev || !activeGroupId || prev === activeGroupId) return
+    const running = useAiTasksStore
+      .getState()
+      .tasks.filter((t) => t.pageId === pageId && t.groupId === prev && t.status === 'running')
+    if (running.length) {
+      running.forEach((task) => useAiTasksStore.getState().interrupt(task.id))
+      sessionStorage.setItem(GROUP_AI_INTERRUPT_FLAG, '1')
+    }
+  }, [activeGroupId, pageId])
+
+  // ===== 组管理（新增 / 重命名 / 删除进回收站）=====
+  const [groupCreateOpen, setGroupCreateOpen] = useState(false)
+  /** 重命名目标组：组标签右键菜单触发（null 关闭弹窗） */
+  const [renameTarget, setRenameTarget] = useState<CompareGroup | null>(null)
+  /** 修改图片目标组：右键菜单「修改图片」触发（null 关闭弹窗） */
+  const [imagesTarget, setImagesTarget] = useState<CompareGroup | null>(null)
+  /** 新组默认名：对比组1、对比组2…（跳过本页已被占用的序号） */
+  const nextGroupDefaultName = useMemo(() => {
+    const used = new Set(groupList.map((g) => g.name))
+    let n = 1
+    while (used.has(tr('groupDefaultName', 'compareWorkbench', { n }))) n += 1
+    return tr('groupDefaultName', 'compareWorkbench', { n })
+  }, [groupList])
+  // ===== auto 域组管理（自动走查模式新增组 / 编辑链接） =====
+  /** 新增 auto 组弹窗开关（figma + dev 链接录入） */
+  const [autoCreateOpen, setAutoCreateOpen] = useState(false)
+  /** 编辑链接目标 auto 组：右键菜单「编辑链接」触发（null 关闭弹窗） */
+  const [linksTarget, setLinksTarget] = useState<CompareGroup | null>(null)
+  /** auto 新组默认名：与 manual 域共用同一套序号文案，但在 auto 域内独立编号 */
+  const nextAutoGroupDefaultName = useMemo(() => {
+    const used = new Set(autoGroupList.map((g) => g.name))
+    let n = 1
+    while (used.has(tr('groupDefaultName', 'compareWorkbench', { n }))) n += 1
+    return tr('groupDefaultName', 'compareWorkbench', { n })
+  }, [autoGroupList])
+  /** 删除当前组：二次确认 → 软删进回收站（组内标注连带清除，可还原）→ 切到剩余第一组 */
+  const handleDeleteGroup = async (target?: CompareGroup) => {
+    const g = target ?? activeGroup
+    if (!g || !projectId) return
+    const ok = await confirmDialog({
+      title: tr('deleteGroup', 'compareWorkbench'),
+      message: tr('groupDeleteConfirm', 'compareWorkbench', { name: g.name }),
+      tone: 'danger'
+    })
+    if (!ok) return
+    await softDeleteGroups([g.id])
+    showToast(tr('movedToTrash', 'common'), { tone: 'info' })
+    // 回退到同域（manual/auto）剩余首组；删除的是非激活组时不影响当前画板
+    if (g.mode === 'auto') {
+      const rest = autoGroupList.filter((x) => x.id !== g.id)
+      setActiveAutoGroupId((cur) => (cur === g.id ? (rest[0]?.id ?? null) : cur))
+    } else {
+      const rest = groupList.filter((x) => x.id !== g.id)
+      setActiveGroupId((cur) => (cur === g.id ? (rest[0]?.id ?? null) : cur))
+    }
+  }
+
+  // 页面本体不存在（已被删除/加载中）且始终无组：给返回出口，避免空白页
+  if (!groupList.length && !page) {
+    return (
+      <div className="page compare-page">
+        <div className="compare-empty-state">
+          <p>{t('pageGone')}</p>
+          <button className="btn-primary" onClick={() => navigate(projectId ? `/project/${projectId}` : '/')}>
+            {t('backToProject')}
+          </button>
+        </div>
+      </div>
+    )
+  }
+
+  // 无可用组：ensurePageGroups 迁移完成前短暂空态，保留新增组入口
+  if (!groupList.length) {
+    return (
+      <div className="page compare-page">
+        <div className="compare-empty-state">
+          <p>{t('noGroupsTip')}</p>
+          <button className="btn-primary" onClick={() => setGroupCreateOpen(true)}>
+            {t('addGroup')}
+          </button>
+        </div>
+        {groupCreateOpen && pageId && (
+          <GroupCreateModal
+            pageId={pageId}
+            defaultName={nextGroupDefaultName}
+            onCreated={(id) => {
+              setGroupCreateOpen(false)
+              setActiveGroupId(id)
+            }}
+            onCancel={() => setGroupCreateOpen(false)}
+          />
+        )}
+      </div>
+    )
+  }
+
+  // 活跃组尚未确定（组数据刚就绪、回退首个组的 effect 尚未提交）：空壳占位一帧，
+  // 避免以 null 组挂载 WorkbenchPane（渲染期读取 group.id 直接崩溃 → 白屏）
+  if (!activeGroup) {
+    return <div className="page compare-page" />
+  }
+
+  return (
+    <>
+      <WorkbenchPane
+        key={activeGroupId ?? 'none'}
+        group={activeGroup}
+        groups={groupList}
+        page={page}
+        project={project}
+        parentFolder={parentFolder}
+        specMenuOn={specMenuOn}
+        onSwitchGroup={setActiveGroupId}
+        onOpenAddGroup={() => setGroupCreateOpen(true)}
+        onOpenRenameGroup={(g) => setRenameTarget(g)}
+        onOpenEditImages={(g) => setImagesTarget(g)}
+        onOpenEditLinks={(g) => setLinksTarget(g)}
+        onDeleteGroup={(g) => void handleDeleteGroup(g)}
+        autoGroups={autoGroupList}
+        autoGroup={activeAutoGroup}
+        onSwitchAutoGroup={setActiveAutoGroupId}
+        onOpenAddAutoGroup={() => setAutoCreateOpen(true)}
+      />
+      {groupCreateOpen && pageId && (
+        <GroupCreateModal
+          pageId={pageId}
+          defaultName={nextGroupDefaultName}
+          onCreated={(id) => {
+            setGroupCreateOpen(false)
+            setActiveGroupId(id)
+          }}
+          onCancel={() => setGroupCreateOpen(false)}
+        />
+      )}
+      {autoCreateOpen && pageId && (
+        <GroupCreateAutoModal
+          pageId={pageId}
+          defaultName={nextAutoGroupDefaultName}
+          onCreated={(id) => {
+            setAutoCreateOpen(false)
+            setActiveAutoGroupId(id)
+          }}
+          onCancel={() => setAutoCreateOpen(false)}
+        />
+      )}
+      {renameTarget && (
+        <GroupRenameModal
+          group={renameTarget}
+          existingNames={(renameTarget.mode === 'auto' ? autoGroupList : groupList)
+            .filter((g) => g.id !== renameTarget.id)
+            .map((g) => g.name)}
+          onCancel={() => setRenameTarget(null)}
+        />
+      )}
+      {imagesTarget && <GroupEditImagesModal group={imagesTarget} onCancel={() => setImagesTarget(null)} />}
+      {linksTarget && <GroupEditLinksModal group={linksTarget} onCancel={() => setLinksTarget(null)} />}
+    </>
+  )
+}
+
+function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn, onSwitchGroup, onOpenAddGroup, onOpenRenameGroup, onOpenEditImages, onOpenEditLinks, onDeleteGroup, autoGroups, autoGroup, onSwitchAutoGroup, onOpenAddAutoGroup }: WorkbenchPaneProps) {
   const { t } = useTranslation('compareWorkbench')
   const { projectId, pageId } = useParams<{ projectId: string; pageId: string }>()
   const [searchParams, setSearchParams] = useSearchParams()
   const location = useLocation()
   const navigate = useNavigate()
-  const page = useLiveQuery(() => db.pages.get(pageId!), [pageId])
-  const project = useLiveQuery(() => db.projects.get(projectId!), [projectId])
-  /** 页面所在文件夹：横幅「返回上一级」用——页面挂在文件夹内时返回该文件夹视图，否则返回项目详情根 */
-  const parentFolder = useLiveQuery(
-    () => (page?.folderId ? db.folders.get(page.folderId) : undefined),
-    [page?.folderId]
-  )
+  // page / project / parentFolder / specMenuOn 由宿主下发（跨组稳定）：横幅返回链接、平台徽标、
+  // 绑定规范按钮等首帧即有值，切组重挂载不再闪「...」或按钮消失
+  /** 组标签右键菜单：记录定位与目标组（重命名 / 修改图片 / 删除本组） */
+  const [groupMenu, setGroupMenu] = useState<{ x: number; y: number; group: CompareGroup } | null>(null)
+
+  /** 右键菜单打开期间：点击任意处 / 滚动 / 缩放 / Esc 均关闭；右键其他区域也关闭
+      （右键组标签除外——那次 contextmenu 用于打开/切换菜单，若不放过会被全局监听立即关闭） */
+  useEffect(() => {
+    if (!groupMenu) return
+    const close = (): void => setGroupMenu(null)
+    const onCtx = (e: MouseEvent): void => {
+      if ((e.target as HTMLElement | null)?.closest?.('.group-tab')) return
+      close()
+    }
+    window.addEventListener('click', close)
+    window.addEventListener('contextmenu', onCtx)
+    window.addEventListener('resize', close)
+    window.addEventListener('scroll', close, true)
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') close()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('click', close)
+      window.removeEventListener('contextmenu', onCtx)
+      window.removeEventListener('resize', close)
+      window.removeEventListener('scroll', close, true)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [groupMenu])
   /** 横幅返回链接目标与文案（文件夹已删除时兜底回项目根） */
   const backTarget = parentFolder ? `/project/${projectId}?f=${parentFolder.id}` : `/project/${projectId}`
   const backLabel = parentFolder?.name ?? project?.name ?? t('backToProject')
-  const issues = useLiveQuery(() => db.issues.where('pageId').equals(pageId!).toArray(), [pageId])
-
-  const [designUrl, setDesignUrl] = useState('')
-  const [shotUrl, setShotUrl] = useState('')
-  const [mode, setMode] = useState<ViewMode>('side-by-side')
   /** 工作台模式：手动标注 / 自动走查（双模式共存，切换保留各自状态）；外部跳转可经 location.state 直接进入审核（自动走查）视图 */
   const [workMode, setWorkMode] = useState<WorkMode>(() => {
     if ((location.state as { mode?: WorkMode } | null)?.mode === 'auto') return 'auto'
     // 打开设置等跳转会卸载本组件，按页面记忆上次的工作模式，返回本页时恢复（默认手动标注）
     return sessionStorage.getItem(`work-mode:${projectId}/${pageId}`) === 'auto' ? 'auto' : 'manual'
   })
+
+  // 当前模式的组域：手动标注用 manual 域组，自动走查用 auto 域组（列表与激活状态完全隔离，切模式各自恢复）
+  const domainGroups = workMode === 'auto' ? autoGroups : groups
+  const domainGroup = workMode === 'auto' ? autoGroup : group
+  /** 当前域激活组 id（auto 组未建时回退 manual 组：任务归属 / 导出锚点等只读场景用） */
+  const domainGroupId = domainGroup?.id ?? group.id
+  // 本组标注：按当前域激活组过滤（旧数据 groupId 为空时归入 manual 域默认组；auto 域组缺失时暂不展示）
+  const issues = useLiveQuery(
+    async () =>
+      (await db.issues.where('pageId').equals(pageId!).toArray()).filter(
+        (i) => (i.groupId ?? group.id) === domainGroup?.id
+      ),
+    [pageId, group.id, domainGroup?.id]
+  )
+
+  // ===== 视图状态按组持久化：切组后缩放/对比模式/滑块等自动恢复（键含组 ID，组间互不覆盖）=====
+  interface WbViewState {
+    zoom: number
+    mode: ViewMode
+    sliderPos: number
+    showDivider: boolean
+    syncScroll: boolean
+    pickerSync: boolean
+  }
+  const wbViewKey = `wb-view:${projectId}/${pageId}/${group.id}`
+  const savedWbView: Partial<WbViewState> = (() => {
+    try {
+      return JSON.parse(sessionStorage.getItem(wbViewKey) ?? '{}') as Partial<WbViewState>
+    } catch {
+      return {}
+    }
+  })()
+
+  const [designUrl, setDesignUrl] = useState('')
+  const [shotUrl, setShotUrl] = useState('')
+  const [mode, setMode] = useState<ViewMode>(() => savedWbView.mode ?? 'side-by-side')
   /** 自动走查设置（Figma 连接 / 开发 URL）卡片是否展开，折叠按钮在工作模式切换左侧 */
   const [walkControlsOpen, setWalkControlsOpen] = useState(true)
   /** 页面内全屏标注：仅切换本页布局（隐藏横幅/工具栏 + body class 折叠侧边栏），不调用 Electron 系统全屏。
@@ -225,15 +597,15 @@ export default function CompareWorkbench() {
   const [isAnnotateFullscreen, setIsAnnotateFullscreen] = useState<boolean>(() =>
     sessionStorage.getItem(`annotate-fullscreen:${projectId}/${pageId}`) === '1'
   )
-  const [zoom, setZoom] = useState(1)
-  const [syncScroll, setSyncScroll] = useState(true)
+  const [zoom, setZoom] = useState(() => savedWbView.zoom ?? 1)
+  const [syncScroll, setSyncScroll] = useState(() => savedWbView.syncScroll ?? true)
   /** 取色是否同步双图：开启时一次点击在设计稿与开发截图同一坐标各生成一条吸色标注 */
-  const [pickerSync, setPickerSync] = useState(true)
+  const [pickerSync, setPickerSync] = useState(() => savedWbView.pickerSync ?? true)
   /** 吸色同步取样：正在悬停一侧的上报采样点（归一化 + 来源画布），对侧画布据此镜像放大镜 */
   const [pickerPixel, setPickerPixel] = useState<{ nx: number; ny: number; from: TargetImage } | null>(null)
-  const [sliderPos, setSliderPos] = useState(50)
+  const [sliderPos, setSliderPos] = useState(() => savedWbView.sliderPos ?? 50)
   /** 滑块模式：是否显示分界线（隐藏后画布分界线与调整滑杆都收起） */
-  const [showDivider, setShowDivider] = useState(true)
+  const [showDivider, setShowDivider] = useState(() => savedWbView.showDivider ?? true)
   /** 当前标注工具，默认抓手（浏览/平移），选择标注工具后可直接绘制 */
   const [tool, setTool] = useState<ToolValue>('hand')
   /** 吸色工具 + 同步取样开启时才镜像放大镜；关闭（切工具/关同步）时清掉残留采样点 */
@@ -241,6 +613,13 @@ export default function CompareWorkbench() {
   useEffect(() => {
     if (!pickerSyncActive) setPickerPixel(null)
   }, [pickerSyncActive])
+  // 视图状态变化即时写回 sessionStorage（切组后再回来仍保留本组的缩放/模式等）
+  useEffect(() => {
+    sessionStorage.setItem(
+      wbViewKey,
+      JSON.stringify({ zoom, mode, sliderPos, showDivider, syncScroll, pickerSync })
+    )
+  }, [wbViewKey, zoom, mode, sliderPos, showDivider, syncScroll, pickerSync])
   /** 问题清单抽屉 */
   const [drawerOpen, setDrawerOpen] = useState(false)
   // 问题清单点击卡片 → 画布上对应标注闪烁定位（约 2.2s 后自动清除）
@@ -256,24 +635,12 @@ export default function CompareWorkbench() {
   const [editPageOpen, setEditPageOpen] = useState(false)
   /** 绑定规范弹窗（仅绑定规范，按当前页面端类型显示分类；项目编辑在项目详情页进行） */
   const [bindSpecOpen, setBindSpecOpen] = useState(false)
-  /** 设计规范菜单开关（设置页「通用」控制，关闭后横幅不显示「绑定规范」按钮；默认开启） */
-  const [specMenuOn, setSpecMenuOn] = useState(true)
   /** 编辑中的已有问题 / 新建草稿（null = 弹窗关闭） */
   const [editingIssue, setEditingIssue] = useState<Issue | null>(null)
 
-  /** 标注撤销/重做历史栈（手动标注的新增/删除/编辑共用，切页清空） */
+  /** 标注撤销/重做历史栈（手动标注的新增/删除/编辑共用，切组清空） */
   const [undoStack, setUndoStack] = useState<HistoryOp[]>([])
   const [redoStack, setRedoStack] = useState<HistoryOp[]>([])
-
-  // 设计规范菜单开关联动：初次读取 config，设置页切换后经 spec-menu-change 事件即时同步（与侧边栏同一机制）
-  useEffect(() => {
-    const refresh = () => {
-      void window.electronAPI.getConfig().then((cfg) => setSpecMenuOn(cfg.specMenuEnabled !== false))
-    }
-    refresh()
-    window.addEventListener('spec-menu-change', refresh)
-    return () => window.removeEventListener('spec-menu-change', refresh)
-  }, [])
 
   /** 在标注图上高亮闪烁指定标注（重复点击重置计时），并进入/退出聚焦查看 */
   const handleFlash = (issue: Issue) => {
@@ -285,13 +652,18 @@ export default function CompareWorkbench() {
 
   // AI 识别后台任务：切页后返回时恢复结果提示；按钮不被进行中的任务禁用，可并行发起多个
   const aiTasks = useAiTasksStore((s) => s.tasks)
-  const aiRunningCount = aiTasks.filter((t) => t.pageId === pageId && t.status === 'running').length
+  const aiRunningCount = aiTasks.filter(
+    (t) => t.pageId === pageId && t.groupId === domainGroupId && t.status === 'running'
+  ).length
   // 豆包下载按钮同款光晕交互：指针跟随光斑 + 空闲自动巡游
   const aiBtnGlowRef = usePointerGlow<HTMLButtonElement>()
   useEffect(() => {
     if (!pageId) return
     const finished = aiTasks.filter(
-      (t) => t.pageId === pageId && (t.status === 'done' || t.status === 'failed' || t.status === 'interrupted')
+      (t) =>
+        t.pageId === pageId &&
+        t.groupId === domainGroupId &&
+        (t.status === 'done' || t.status === 'failed' || t.status === 'interrupted')
     )
     if (finished.length === 0) return
     const done = finished.filter((t) => t.status === 'done')
@@ -326,6 +698,13 @@ export default function CompareWorkbench() {
   /** 默认 AI 模型（未配置为 null） */
   const [aiModel, setAiModel] = useState<{ id: string; name: string } | null>(null)
   const [aiMsg, setAiMsg] = useState<{ ok: boolean; text: string } | null>(null)
+  // 从其他对比组切来：上一组进行中的 AI 任务已在切换瞬间终止，进入本组时提示一次
+  useEffect(() => {
+    if (sessionStorage.getItem(GROUP_AI_INTERRUPT_FLAG) !== '1') return
+    sessionStorage.removeItem(GROUP_AI_INTERRUPT_FLAG)
+    setAiMsg({ ok: false, text: t('aiInterruptedSwitch') })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
   const [skills, setSkills] = useState<SkillItemLite[]>([])
   /** AI 识别前的技能选择弹窗（可多选） */
   const [skillPickOpen, setSkillPickOpen] = useState(false)
@@ -335,11 +714,14 @@ export default function CompareWorkbench() {
 
   useEffect(() => {
     window.electronAPI.getConfig().then((cfg) => {
-      const models = (cfg.aiModels as { id: string; name: string }[] | undefined) ?? []
+      // AI 模型列表（已停用的模型不参与识别）；默认优先，无则取第一个启用模型
+      const models = ((cfg.aiModels as { id: string; name: string; enabled?: boolean }[] | undefined) ?? []).filter(
+        (m) => m.enabled !== false
+      )
       const defId = (cfg.aiDefaultModelId as string | undefined) ?? models[0]?.id ?? ''
       setAiModel(models.find((m) => m.id === defId) ?? models[0] ?? null)
-      // SkillHub 技能列表：AI 识别时弹窗多选作为走查指引
-      setSkills((cfg.skills as SkillItemLite[] | undefined) ?? [])
+      // SkillHub 技能列表：AI 识别时弹窗多选作为走查指引（已停用的技能不显示、不注入）
+      setSkills(((cfg.skills as SkillItemLite[] | undefined) ?? []).filter((s) => s.enabled !== false))
     })
   }, [])
 
@@ -374,29 +756,40 @@ export default function CompareWorkbench() {
     return () => window.cancelAnimationFrame(raf)
   }, [focusIssue, workMode])
 
+  // 双图按当前组加载：组记录（designImagePath/screenshotPath）变化时刷新（新增/重传/重命名均走 liveQuery）。
+  // 先取模块级缓存（命中则首帧即有图），再异步读取并回写缓存
   useEffect(() => {
-    if (page?.designImagePath) {
-      window.electronAPI.readImage(page.designImagePath).then((url) => setDesignUrl(url ?? ''))
+    const designPath = group.designImagePath
+    const shotPath = group.screenshotPath
+    if (designPath) {
+      const cached = imageDataUrlCache.get(designPath)
+      if (cached) setDesignUrl(cached)
+      window.electronAPI.readImage(designPath).then((url) => {
+        const next = url ?? ''
+        imageDataUrlCache.set(designPath, next)
+        setDesignUrl(next)
+      })
     }
-    if (page?.screenshotPath) {
-      window.electronAPI.readImage(page.screenshotPath).then((url) => setShotUrl(url ?? ''))
+    if (shotPath) {
+      const cached = imageDataUrlCache.get(shotPath)
+      if (cached) setShotUrl(cached)
+      window.electronAPI.readImage(shotPath).then((url) => {
+        const next = url ?? ''
+        imageDataUrlCache.set(shotPath, next)
+        setShotUrl(next)
+      })
     }
-  }, [page])
+  }, [group.designImagePath, group.screenshotPath])
 
-  // ===== 重新上传设计稿 / 开发截图（替换文件并清理旧图） =====
+  // ===== 重新上传本组设计稿 / 开发截图（更新组记录；旧图可能与页面默认组共享，不物理删除） =====
   const handleReupload = async (target: 'design' | 'screenshot') => {
-    if (!pageId) return
     const result = await window.electronAPI.selectImage()
-    if (!result) return
-    const oldPath = target === 'design' ? page?.designImagePath : page?.screenshotPath
-    if (oldPath && oldPath !== result.relativePath) {
-      await window.electronAPI.deleteImage(oldPath).catch(() => undefined)
-    }
-    await db.pages.update(
-      pageId,
+    if (!result || !pageId) return
+    await db.compareGroups.update(
+      group.id,
       target === 'design'
-        ? { designImagePath: result.relativePath, updatedAt: Date.now() }
-        : { screenshotPath: result.relativePath, updatedAt: Date.now() }
+        ? { designImagePath: result.relativePath }
+        : { screenshotPath: result.relativePath }
     )
   }
 
@@ -429,11 +822,8 @@ export default function CompareWorkbench() {
       }
       const buf = await (await fetch(fig.data.screenshotDataUrl)).arrayBuffer()
       const relPath = await window.electronAPI.saveImage(buf, 'png')
-      const oldPath = page?.designImagePath
-      if (oldPath && oldPath !== relPath) {
-        await window.electronAPI.deleteImage(oldPath).catch(() => undefined)
-      }
-      await db.pages.update(pageId, { designImagePath: relPath, updatedAt: Date.now() })
+      // 手动双图为组级数据：仅更新当前组的设计稿，页面字段与旧图不动（可能被默认组共享）
+      await db.compareGroups.update(group.id, { designImagePath: relPath })
       setReupDesignOpen(false)
     } catch (e) {
       setReupDesignErr(e instanceof Error ? e.message : String(e))
@@ -446,18 +836,28 @@ export default function CompareWorkbench() {
   // 组件，必须靠 query 通知，否则会停留在上次记忆的模式）；消费后立即从 URL 移除，
   // 保证用户手动切换模式后再次跳转仍能触发
   const viewParam = searchParams.get('view')
+  // ?view=auto&autostart=1（新建页面仅填 Figma 链接 + 开发 URL 直达）：进入自动走查即自动发起走查
+  const [walkAutoStart, setWalkAutoStart] = useState(false)
   useEffect(() => {
     if (viewParam !== 'auto' && viewParam !== 'manual') return
+    if (viewParam === 'auto' && searchParams.get('autostart') === '1') setWalkAutoStart(true)
     setWorkMode(viewParam)
     setSearchParams(
       (prev) => {
         const next = new URLSearchParams(prev)
         next.delete('view')
+        next.delete('autostart')
         return next
       },
       { replace: true }
     )
-  }, [viewParam, setSearchParams])
+  }, [viewParam, searchParams, setSearchParams])
+
+  // 自动发起为一次性标记：AutoWalkPanel 挂载（其 effect 先于本 effect 执行）后立即清除，
+  // 之后手动切换模式再回来不会重复发起
+  useEffect(() => {
+    if (walkAutoStart && workMode === 'auto' && page) setWalkAutoStart(false)
+  }, [walkAutoStart, workMode, page])
 
   // 从问题清单「定位」跳转：?issue=<id>，打开对应编辑弹窗
   const focusIssueId = searchParams.get('issue')
@@ -641,7 +1041,7 @@ export default function CompareWorkbench() {
   const issueNos = useMemo(() => {
     const m = new Map<string, number>()
     ;[...(issues ?? [])]
-      .filter((i) => (workMode === 'auto' ? i.imgSet === 'walk' : i.imgSet !== 'walk'))
+      .filter((i) => (workMode === 'auto' ? i.imgSet === 'walk' : i.imgSet !== 'walk') && !isRegion(i))
       .sort((a, b) => a.createdAt - b.createdAt)
       .forEach((i, idx) => m.set(i.id, idx + 1))
     return m
@@ -651,6 +1051,35 @@ export default function CompareWorkbench() {
   const isManual = (i: Issue) => i.imgSet !== 'walk'
   const designIssues = (issues ?? []).filter((i) => isManual(i) && i.targetImage === 'design' && renderOnCanvas(i))
   const shotIssues = (issues ?? []).filter((i) => isManual(i) && i.targetImage === 'screenshot' && renderOnCanvas(i))
+
+  // ===== 定点 AI 分析：画布上的分析区域框（shape=region，仅手动标注 tab），按创建顺序编号 =====
+  /** 全部区域框：仅在手动标注 tab 创建与显示（imgSet 缺省/manual），按创建顺序即清单编号 */
+  const regions = useMemo(
+    () => (issues ?? []).filter((i) => isRegion(i) && isManual(i)).sort((a, b) => a.createdAt - b.createdAt),
+    [issues]
+  )
+  const regionNoOf = (i: Issue) => Math.max(1, regions.findIndex((r) => r.id === i.id) + 1)
+  /** 正在编辑备注的区域框 */
+  const [regionEditing, setRegionEditing] = useState<Issue | null>(null)
+  /** 定点分析运行态：分析中的区域 id 集合；失败区域 id → 提示文案；进度（已完成/总数） */
+  const [regionRunning, setRegionRunning] = useState<Set<string>>(new Set())
+  const [regionErrors, setRegionErrors] = useState<Record<string, string>>({})
+  const [regionProgress, setRegionProgress] = useState<{ done: number; total: number } | null>(null)
+  /** 上次发起定点分析所用技能（失败区域重试沿用） */
+  const lastSkillIdsRef = useRef<string[]>([])
+  /** 画布区域框运行态（running / error） */
+  const regionStates = useMemo(() => {
+    const m: Record<string, 'running' | 'error'> = {}
+    regionRunning.forEach((id) => (m[id] = 'running'))
+    Object.keys(regionErrors).forEach((id) => {
+      if (!m[id]) m[id] = 'error'
+    })
+    return m
+  }, [regionRunning, regionErrors])
+  /** 单击标注：区域框打开备注弹窗（备注随区域发给 AI），其余问题打开问题编辑弹窗 */
+  const openIssueEditor = (issue: Issue) => (isRegion(issue) ? setRegionEditing(issue) : setEditingIssue(issue))
+  /** 区域框分析失败后重试：沿用上次发起分析所用技能 */
+  const retryRegion = (regionId: string) => void runRegionAnalysis([regionId], lastSkillIdsRef.current)
 
   // ===== 标注撤销 / 重做：基于可逆操作栈（新增/删除/编辑/移动），Cmd+Z 撤销、Cmd+Shift+Z 重做 =====
   /** 记录一步标注操作（入撤销栈并清空重做栈，上限 50 步） */
@@ -721,6 +1150,7 @@ export default function CompareWorkbench() {
     const issue: Issue = {
       id: genId(),
       pageId,
+      groupId: group.id,
       targetImage: creating.targetImage,
       x: creating.rect.x,
       y: creating.rect.y,
@@ -739,6 +1169,70 @@ export default function CompareWorkbench() {
     pushHistory({ type: 'add', issues: [issue] })
     void touchPage(pageId)
     setCreating(null)
+  }
+
+  // ===== 定点 AI 分析：区域框（shape=region）创建 / 备注 / 删除 =====
+  /** 区域框创建即落库（不进问题清单），随后弹备注弹窗：备注选填，会随区域一同发给 AI 作为补充校验要求 */
+  const handleRegionCreate = async (rect: NormalizedRect, targetImage: TargetImage) => {
+    if (!pageId) return
+    const region: Issue = {
+      id: genId(),
+      pageId,
+      groupId: group.id,
+      targetImage,
+      x: rect.x,
+      y: rect.y,
+      width: rect.width,
+      height: rect.height,
+      shape: 'region',
+      description: '',
+      severity: 'suggestion',
+      category: CATEGORY_UNSET,
+      status: 'pending',
+      createdAt: Date.now()
+    }
+    await db.issues.add(region)
+    pushHistory({ type: 'add', issues: [region] })
+    void touchPage(pageId)
+    setRegionEditing(region)
+  }
+
+  const handleRegionSave = async (note: string) => {
+    if (!regionEditing) return
+    const after: Issue = { ...regionEditing, description: note }
+    await db.issues.update(regionEditing.id, { description: note })
+    pushHistory({ type: 'update', before: regionEditing, after })
+    void touchPage(regionEditing.pageId)
+    setRegionEditing(null)
+  }
+
+  /** 删除区域框：绑定在该区域上的定点分析结果一并删除（可撤销恢复） */
+  const handleRegionDelete = async () => {
+    if (!regionEditing) return
+    const region = regionEditing
+    const bound = (issues ?? []).filter((i) => i.regionId === region.id)
+    if (
+      bound.length &&
+      !(await confirmDialog({ message: t('regionDeleteCascade', { n: bound.length }), tone: 'danger' }))
+    ) {
+      return
+    }
+    const all = [region, ...bound]
+    pushHistory({ type: 'delete', issues: all })
+    await deleteIssuesCascade(all)
+    void touchPage(region.pageId)
+    setRegionErrors((prev) => {
+      const next = { ...prev }
+      delete next[region.id]
+      return next
+    })
+    setRegionEditing(null)
+  }
+
+  /** 画布绘制完成：区域框工具直接创建区域（不弹问题编辑弹窗），其余工具进入问题创建流程 */
+  const handleCanvasCreate = (rect: NormalizedRect, target: TargetImage) => {
+    if (activeTool === 'region') void handleRegionCreate(rect, target)
+    else setCreating({ rect, targetImage: target, shape: activeTool! })
   }
 
   const handleUpdate = async (fields: {
@@ -812,6 +1306,7 @@ export default function CompareWorkbench() {
       issue = {
         id: genId(),
         pageId,
+        groupId: group.id,
         targetImage: target,
         x: rect.x,
         y: rect.y,
@@ -835,6 +1330,7 @@ export default function CompareWorkbench() {
         rows.push({
           id: genId(),
           pageId,
+          groupId: group.id,
           targetImage: target,
           x: rect.x,
           y: rect.y,
@@ -854,6 +1350,7 @@ export default function CompareWorkbench() {
         rows.push({
           id: genId(),
           pageId,
+          groupId: group.id,
           targetImage: otherTarget,
           x: rect.x,
           y: rect.y,
@@ -910,6 +1407,7 @@ export default function CompareWorkbench() {
     void db.issues.add({
       id: genId(),
       pageId,
+      groupId: group.id,
       targetImage: fields.targetImage,
       x: 0,
       y: 0,
@@ -928,20 +1426,20 @@ export default function CompareWorkbench() {
   const openReverify = async (issue: Issue) => {
     setReverifyIssue(issue)
     setOldScreenshotUrl(null)
-    const p = await db.pages.get(pageId!)
-    if (p?.screenshotPath) {
-      const url = await window.electronAPI.readImage(p.screenshotPath)
+    // 复验基准图 = 当前组的开发截图（组级数据边界）
+    if (group.screenshotPath) {
+      const url = await window.electronAPI.readImage(group.screenshotPath)
       setOldScreenshotUrl(url)
     }
   }
 
   // ===== AI 自动识别走查问题（skillIds：弹窗多选的技能）；可并行发起多个任务 =====
 
-  /** 中断当前页面所有进行中的识别任务（等待中的识别结果将被丢弃） */
+  /** 中断当前组所有进行中的识别任务（等待中的识别结果将被丢弃） */
   const interruptPageTasks = () => {
     useAiTasksStore
       .getState()
-      .tasks.filter((t) => t.pageId === pageId && t.status === 'running')
+      .tasks.filter((t) => t.pageId === pageId && t.groupId === group.id && t.status === 'running')
       .forEach((t) => useAiTasksStore.getState().interrupt(t.id))
   }
 
@@ -969,9 +1467,13 @@ export default function CompareWorkbench() {
     } else if (!designUrl || !shotUrl) {
       return
     }
-    // 手动 AI 识别只覆盖手动候选；自动走查模式只覆盖走查内的 AI 候选
+    // 手动 AI 识别只覆盖手动候选；自动走查模式只覆盖走查内的 AI 候选（定点分析结果绑定区域框，不随全图识别覆盖）
     const candidates = (issues ?? []).filter(
-      (i) => i.isAISuggested && !i.aiConfirmed && (auto ? i.imgSet === 'walk' : i.imgSet !== 'walk')
+      (i) =>
+        i.isAISuggested &&
+        !i.aiConfirmed &&
+        i.source !== 'targeted' &&
+        (auto ? i.imgSet === 'walk' : i.imgSet !== 'walk')
     )
     if (
       candidates.length > 0 &&
@@ -979,8 +1481,10 @@ export default function CompareWorkbench() {
     ) {
       return
     }
-    // 注册后台任务：切换页面不影响识别，返回页面时从这里恢复状态；同页可再次点击并行发起
-    const taskId = useAiTasksStore.getState().start(pageId!, projectId!, page?.pageName ?? '', workMode)
+    // 注册后台任务（stamp 当前组）：切换页面/组不影响识别，返回时从这里恢复状态；同组可再次点击并行发起
+    const taskId = useAiTasksStore
+      .getState()
+      .start(pageId!, projectId!, page?.pageName ?? '', workMode, domainGroupId)
     setAiMsg(null)
     try {
       // 多选技能说明作为走查指引注入请求（Zip 导入的指南文档一并注入，超长截断）
@@ -1023,7 +1527,8 @@ export default function CompareWorkbench() {
       const rows = await aiAnnotationsToIssues(pageId, res.issues ?? [], designDataUrl, shotDataUrl, {
         imgSet: auto ? 'walk' : undefined
       })
-      if (rows.length) await db.issues.bulkAdd(rows)
+      // AI 结果归属当前组（自动走查结果同样 stamp 发起时所在组）
+      if (rows.length) await db.issues.bulkAdd(rows.map((r) => ({ ...r, groupId: group.id })))
       if (rows.length) void touchPage(pageId)
       const doneText = rows.length
         ? t('aiDoneWithCount', { n: rows.length })
@@ -1038,11 +1543,137 @@ export default function CompareWorkbench() {
     }
   }
 
+  // ===== 定点 AI 分析：仅校验画布上框选的区域（AI 识别按钮 → 勾选「根据手动标注区域进行对比走查」） =====
+  // 每个区域单独一次请求（主进程按归一化矩形裁剪放大后送图），逐区域串行执行，单个失败不影响其他区域；
+  // 结果以 source='targeted' + regionId 绑定到区域框，不参与全图识别的候选覆盖
+  const runRegionAnalysis = async (regionIds: string[], skillIds: string[] = []) => {
+    if (!pageId || !aiModel || workMode !== 'manual') return
+    if (regionRunning.size) {
+      setAiMsg({ ok: false, text: t('regionRunningBlock') })
+      return
+    }
+    const targets = regions.filter((r) => regionIds.includes(r.id))
+    if (!targets.length) return
+    if (!designUrl || !shotUrl) {
+      setAiMsg({ ok: false, text: t('regionNeedImages') })
+      return
+    }
+    lastSkillIdsRef.current = skillIds
+    setRegionErrors((prev) => {
+      const next = { ...prev }
+      targets.forEach((r) => delete next[r.id])
+      return next
+    })
+    setRegionRunning(new Set(targets.map((r) => r.id)))
+    setRegionProgress({ done: 0, total: targets.length })
+    // 注册后台任务（stamp 当前组）：与其他识别任务共用进度/中断机制，切换页面/组后回来仍能看到状态
+    const taskId = useAiTasksStore
+      .getState()
+      .start(pageId!, projectId!, page?.pageName ?? '', 'manual', group.id)
+    setAiMsg(null)
+    let found = 0
+    let failed = 0
+    let interrupted = false
+    try {
+      const skillGuides = skills
+        .filter((s) => skillIds.includes(s.id))
+        .map((s) => {
+          const base = `${s.name}${s.desc ? `：${s.desc}` : ''}${s.url ? `（参考：${s.url}）` : ''}`
+          const guides = (s.guides ?? []).map((g) => g.slice(0, 2000)).join('\n\n')
+          return guides ? `${base}\n技能指南：\n${guides}` : base
+        })
+      const specSummary = page
+        ? await loadProjectSpecTokens(page.projectId, page.platform)
+            .then((toks) => (toks.length ? formatSpecSummary(toks) : undefined))
+            .catch(() => undefined)
+        : undefined
+      for (const [idx, region] of targets.entries()) {
+        // 任务被用户中断：剩余区域不再分析，已完成区域的结果保留
+        if (useAiTasksStore.getState().tasks.find((t) => t.id === taskId)?.status !== 'running') {
+          interrupted = true
+          break
+        }
+        setRegionRunning(new Set(targets.slice(idx).map((r) => r.id)))
+        const no = regionNoOf(region)
+        try {
+          const res = await window.electronAPI.aiAnnotateRegion({
+            modelId: aiModel.id,
+            pageName: page?.pageName ?? '',
+            platformLabel: page ? PLATFORM_LABELS[page.platform] : '',
+            designDataUrl: designUrl,
+            shotDataUrl: shotUrl,
+            skillGuides: skillGuides.length ? skillGuides : undefined,
+            walkOptions: { specSummary },
+            region: {
+              id: region.id,
+              note: region.description || undefined,
+              x: region.x,
+              y: region.y,
+              width: region.width,
+              height: region.height
+            }
+          })
+          if (useAiTasksStore.getState().tasks.find((t) => t.id === taskId)?.status !== 'running') {
+            interrupted = true
+            break
+          }
+          if (!res.ok) {
+            failed++
+            setRegionErrors((prev) => ({ ...prev, [region.id]: res.message }))
+            continue
+          }
+          // 重跑同区域：仅替换该区域未被采纳的旧候选，已采纳（aiConfirmed）的结果保留
+          const stale = (issues ?? []).filter((i) => i.regionId === region.id && i.isAISuggested && !i.aiConfirmed)
+          if (stale.length) await db.issues.bulkDelete(stale.map((i) => i.id))
+          const rows = await aiAnnotationsToIssues(pageId, res.issues ?? [], designUrl, shotUrl, {
+            imgSet: 'manual',
+            source: 'targeted',
+            regionId: region.id
+          })
+          if (rows.length) {
+            await db.issues.bulkAdd(rows.map((r) => ({ ...r, groupId: group.id })))
+            found += rows.length
+          }
+        } catch (err) {
+          failed++
+          const errText = err instanceof Error ? err.message : String(err)
+          setRegionErrors((prev) => ({ ...prev, [region.id]: errText }))
+        } finally {
+          if (!interrupted) setRegionProgress({ done: idx + 1, total: targets.length })
+          console.log(`[ai-region] 区域 ${no} ${interrupted ? '中断' : '完成'}（累计发现 ${found} 条）`)
+        }
+      }
+      if (interrupted) {
+        useAiTasksStore.getState().clear(taskId)
+        setAiMsg({ ok: false, text: t('regionInterrupted') })
+        return
+      }
+      if (found) void touchPage(pageId)
+      const doneText = failed
+        ? t('regionDoneWithFail', { ok: targets.length - failed, n: found, failed })
+        : t('regionDone', { total: targets.length, n: found })
+      useAiTasksStore.getState().finish(taskId, true, doneText)
+      setAiMsg({ ok: true, text: doneText })
+      if (found) setDrawerOpen(true)
+    } catch (err) {
+      const errText = err instanceof Error ? err.message : String(err)
+      useAiTasksStore.getState().finish(taskId, false, errText)
+      setAiMsg({ ok: false, text: errText })
+    } finally {
+      setRegionRunning(new Set())
+      setRegionProgress(null)
+    }
+  }
+
   const isOverlay = mode !== 'side-by-side'
 
   /** 抓手工具下仅平移浏览，不进入标注绘制态 */
   const activeTool: AnnotationShape | null = tool === 'hand' ? null : tool
   const panMode = tool === 'hand'
+  // 区域框工具仅手动标注 tab 可用：切到自动走查时回落为抓手，避免在走查图上画出区域框
+  useEffect(() => {
+    if (workMode === 'auto' && tool === 'region') setTool('hand')
+  }, [workMode, tool])
 
   /** 对比视图模式（文案随界面语言生成） */
   const VIEW_MODES: { value: ViewMode; label: string }[] = [
@@ -1052,7 +1683,7 @@ export default function CompareWorkbench() {
     { value: 'blink', label: t('viewBlink') }
   ]
 
-  /** 标注工具（文案随界面语言生成） */
+  /** 标注工具（文案随界面语言生成）；region=定点 AI 分析的区域框（仅手动标注 tab） */
   const TOOLS: { value: ToolValue; label: string; hint: string }[] = [
     { value: 'hand', label: t('toolHand'), hint: t('toolHandHint') },
     { value: 'point', label: t('toolPoint'), hint: t('toolPointHint') },
@@ -1060,7 +1691,8 @@ export default function CompareWorkbench() {
     { value: 'rect', label: t('toolRect'), hint: t('toolRectHint') },
     { value: 'text', label: t('toolText'), hint: t('toolTextHint') },
     { value: 'measure', label: t('toolMeasure'), hint: t('toolMeasureHint') },
-    { value: 'picker', label: t('toolPicker'), hint: t('toolPickerHint') }
+    { value: 'picker', label: t('toolPicker'), hint: t('toolPickerHint') },
+    ...(workMode === 'manual' ? [{ value: 'region' as ToolValue, label: t('toolRegion'), hint: t('toolRegionHint') }] : [])
   ]
 
   return (
@@ -1117,7 +1749,8 @@ export default function CompareWorkbench() {
               <SparklesIcon />
             </span>
             {aiRunningCount
-              ? aiTasks.find((t) => t.status === 'running' && t.pageId === pageId)?.message ?? t('aiRunning')
+              ? aiTasks.find((t) => t.status === 'running' && t.pageId === pageId && t.groupId === group.id)
+                  ?.message ?? t('aiRunning')
               : t('aiRecognize')}
           </button>
           {/* 绑定规范：复用项目编辑弹窗（内含按端分类的规范绑定选择器），置于问题清单左侧；设置页关闭设计规范菜单后隐藏 */}
@@ -1134,14 +1767,107 @@ export default function CompareWorkbench() {
             <ListIcon />
             {t('issueList')}
           </button>
-          <Link to={`/project/${projectId}/page/${pageId}/export`} className="btn-primary" draggable={false}>
+          <Link to={`/project/${projectId}/page/${pageId}/export?group=${domainGroupId}`} className="btn-primary" draggable={false}>
             <ExportIcon />
             {t('exportReport')}
           </Link>
         </div>
-        <img className="rv2-hero-art" src={heroBannerArtUrl} alt={t('aiArtAlt')} draggable={false} />
-        <img className="rv2-hero-art-dark" src={heroBannerArtDarkUrl} alt="" draggable={false} />
+        {/* decoding=sync：切组重挂载时插图随首帧同步绘制（缓存图同步解码），不出现先空白后弹入的闪烁 */}
+        <img className="rv2-hero-art" src={heroBannerArtUrl} alt={t('aiArtAlt')} draggable={false} decoding="sync" />
+        <img className="rv2-hero-art-dark" src={heroBannerArtDarkUrl} alt="" draggable={false} decoding="sync" />
       </div>
+      )}
+
+      {/* 对比组管理栏：页面内多组对比——左侧标签页内切换组别（不改路由，仅 2 组及以上显示标签），
+          右侧新增 / 重命名 / 删除当前组；标注、AI 结果、视图状态均按组隔离 */}
+      {!isAnnotateFullscreen && (
+        <div className="group-bar">
+          {/* 组标题标签仅 2 组及以上显示（单组时页名即组名，无需重复）；「新增对比组」内联在标签区尾部；
+              重命名 / 修改图片 / 删除收进标签右键菜单，不再展示独立按钮 */}
+          <div className="group-bar-tabs">
+            {domainGroups.length > 1 &&
+              domainGroups.map((g) => (
+                <button
+                  key={g.id}
+                  type="button"
+                  className={`group-tab${g.id === domainGroupId ? ' active' : ''}`}
+                  title={g.name}
+                  onClick={() => {
+                    if (g.id !== domainGroupId) {
+                      if (workMode === 'auto') onSwitchAutoGroup(g.id)
+                      else onSwitchGroup(g.id)
+                    }
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault()
+                    setGroupMenu({ x: e.clientX, y: e.clientY, group: g })
+                  }}
+                >
+                  {g.name}
+                </button>
+              ))}
+            {/* 新增对比组：手动标注弹窗传图，自动走查弹窗填 Figma/开发链接（两域组互不混用） */}
+            <button
+              type="button"
+              className="group-add"
+              title={t('addGroupTip')}
+              onClick={workMode === 'auto' ? onOpenAddAutoGroup : onOpenAddGroup}
+            >
+              <PlusIcon />
+              {t('addGroup')}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 组标签右键菜单：重命名 / 修改图片 / 删除本组（作用于被右键的组） */}
+      {groupMenu && (
+        <div className="ctx-menu" style={{ left: groupMenu.x, top: groupMenu.y }}>
+          <button
+            type="button"
+            className="ctx-menu-item"
+            onClick={() => {
+              onOpenRenameGroup(groupMenu.group)
+              setGroupMenu(null)
+            }}
+          >
+            {t('ctxMenuRename')}
+          </button>
+          {/* 第三项按组模式分流：auto 组编辑 Figma/开发链接，manual 组替换双图 */}
+          {groupMenu.group.mode === 'auto' ? (
+            <button
+              type="button"
+              className="ctx-menu-item"
+              onClick={() => {
+                onOpenEditLinks(groupMenu.group)
+                setGroupMenu(null)
+              }}
+            >
+              {t('ctxMenuEditLinks')}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="ctx-menu-item"
+              onClick={() => {
+                onOpenEditImages(groupMenu.group)
+                setGroupMenu(null)
+              }}
+            >
+              {t('ctxMenuEditImages')}
+            </button>
+          )}
+          <button
+            type="button"
+            className="ctx-menu-item danger"
+            onClick={() => {
+              onDeleteGroup(groupMenu.group)
+              setGroupMenu(null)
+            }}
+          >
+            {t('ctxMenuDelete')}
+          </button>
+        </div>
       )}
 
       {aiMsg && (
@@ -1160,6 +1886,16 @@ export default function CompareWorkbench() {
           >
             ×
           </button>
+        </p>
+      )}
+
+      {/* 定点分析进度条：逐区域串行分析，显示已完成 / 总数 */}
+      {regionProgress && (
+        <p className="ai-msg region-progress">
+          <span>
+            <i className="region-spin" aria-hidden />
+            {t('regionProgress', { done: regionProgress.done, total: regionProgress.total })}
+          </span>
         </p>
       )}
 
@@ -1196,7 +1932,8 @@ export default function CompareWorkbench() {
                 <path d="M15 18l-6-6 6-6" />
               </svg>
             </Link>
-            <span className="fs-page-title">{page?.pageName ?? '...'}</span>
+            {/* 全屏标题显示当前对比组名（组即当前走查对象）；兜底页名 */}
+            <span className="fs-page-title">{domainGroup?.name || page?.pageName || '...'}</span>
           </div>
         )}
         <div className="workbench-tools">
@@ -1321,7 +2058,7 @@ export default function CompareWorkbench() {
                 <ListIcon />
               </button>
               <Link
-                to={`/project/${projectId}/page/${pageId}/export`}
+                to={`/project/${projectId}/page/${pageId}/export?group=${domainGroupId}`}
                 className="seg-icon-btn"
                 title={t('exportReport')}
                 draggable={false}
@@ -1363,12 +2100,21 @@ export default function CompareWorkbench() {
         {workMode === 'auto' ? (
           page && (
             <AutoWalkPanel
-              page={page}
+              /* auto 组绑定：链接读取/写回均落在当前 auto 组（合成 page 注入组链接，多组互不串扰）；切组 key 重挂载刷新面板状态 */
+              key={domainGroupId}
+              page={{
+                ...page,
+                figmaUrl: autoGroup?.figmaUrl ?? page.figmaUrl,
+                devUrl: autoGroup?.devUrl ?? page.devUrl
+              }}
+              groupId={domainGroupId}
               issues={issues ?? []}
+              urlPersist="group"
               onWalkDone={() => setWorkMode('manual')}
               focusIssue={focusIssue}
               onExitFocus={() => setFocusIssue(null)}
               controlsOpen={walkControlsOpen}
+              autoStartRun={walkAutoStart}
             />
           )
         ) : isOverlay ? (
@@ -1411,12 +2157,13 @@ export default function CompareWorkbench() {
                     spacePan={spaceHeld}
                     targetImage="screenshot"
                     noOf={(issue) => issueNos.get(issue.id) ?? 0}
-                    onCreate={(rect, target) =>
-                      setCreating({ rect, targetImage: target, shape: activeTool! })
-                    }
+                    onCreate={handleCanvasCreate}
                     onQuickCreate={handleQuickCreate}
                     onMove={handleMove}
-                    onEdit={(issue) => setEditingIssue(issue)}
+                    onEdit={openIssueEditor}
+                    regionStates={regionStates}
+                    onRetryRegion={retryRegion}
+                    regionNoOf={regionNoOf}
                     flashId={flashId}
                     focusId={focusIssue?.id ?? null}
                   />
@@ -1468,16 +2215,19 @@ export default function CompareWorkbench() {
                     </svg>
                   </button>
                 </span>
-                <button
-                  className="panel-upload"
-                  onClick={() => {
-                    setReupDesignErr('')
-                    setReupDesignOpen(true)
-                  }}
-                  title={t('reuploadDesignTitle')}
-                >
-                  {t('reupload')}
-                </button>
+                {/* 已有图才显示「重新上传」；空图时画板内展示上传引导按钮 */}
+                {designUrl && (
+                  <button
+                    className="panel-upload"
+                    onClick={() => {
+                      setReupDesignErr('')
+                      setReupDesignOpen(true)
+                    }}
+                    title={t('reuploadDesignTitle')}
+                  >
+                    {t('reupload')}
+                  </button>
+                )}
               </div>
               <div
                 ref={designRef}
@@ -1496,17 +2246,37 @@ export default function CompareWorkbench() {
                   spacePan={spaceHeld}
                       targetImage="design"
                       noOf={(issue) => issueNos.get(issue.id) ?? 0}
-                      onCreate={(rect, target) =>
-                        setCreating({ rect, targetImage: target, shape: activeTool! })
-                      }
+                      onCreate={handleCanvasCreate}
                       onQuickCreate={handleQuickCreate}
                       onMove={handleMove}
-                      onEdit={(issue) => setEditingIssue(issue)}
+                      onEdit={openIssueEditor}
+                      regionStates={regionStates}
+                      onRetryRegion={retryRegion}
+                      regionNoOf={regionNoOf}
                       flashId={flashId}
                       focusId={focusIssue?.id ?? null}
                       mirrorLoupe={pickerSyncActive && pickerPixel?.from === 'screenshot' ? pickerPixel : null}
                       onPickerPixel={pickerSyncActive ? (p) => setPickerPixel(p ? { ...p, from: 'design' } : null) : undefined}
                     />
+                  </div>
+                )}
+                {!designUrl && (
+                  <div className="canvas-empty">
+                    <button
+                      type="button"
+                      className="canvas-upload-btn"
+                      onClick={() => {
+                        setReupDesignErr('')
+                        setReupDesignOpen(true)
+                      }}
+                    >
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                        <path d="M12 16V4" />
+                        <path d="m6 10 6-6 6 6" />
+                        <path d="M4 20h16" />
+                      </svg>
+                      {t('uploadDesignEmpty')}
+                    </button>
                   </div>
                 )}
               </div>
@@ -1543,13 +2313,15 @@ export default function CompareWorkbench() {
                     </svg>
                   </button>
                 </span>
-                <button
-                  className="panel-upload"
-                  onClick={() => handleReupload('screenshot')}
-                  title={t('reuploadShotTitle')}
-                >
-                  {t('reupload')}
-                </button>
+                {shotUrl && (
+                  <button
+                    className="panel-upload"
+                    onClick={() => handleReupload('screenshot')}
+                    title={t('reuploadShotTitle')}
+                  >
+                    {t('reupload')}
+                  </button>
+                )}
               </div>
               <div
                 ref={shotRef}
@@ -1568,17 +2340,34 @@ export default function CompareWorkbench() {
                   spacePan={spaceHeld}
                       targetImage="screenshot"
                       noOf={(issue) => issueNos.get(issue.id) ?? 0}
-                      onCreate={(rect, target) =>
-                        setCreating({ rect, targetImage: target, shape: activeTool! })
-                      }
+                      onCreate={handleCanvasCreate}
                       onQuickCreate={handleQuickCreate}
                       onMove={handleMove}
-                      onEdit={(issue) => setEditingIssue(issue)}
+                      onEdit={openIssueEditor}
+                      regionStates={regionStates}
+                      onRetryRegion={retryRegion}
+                      regionNoOf={regionNoOf}
                       flashId={flashId}
                       focusId={focusIssue?.id ?? null}
                       mirrorLoupe={pickerSyncActive && pickerPixel?.from === 'design' ? pickerPixel : null}
                       onPickerPixel={pickerSyncActive ? (p) => setPickerPixel(p ? { ...p, from: 'screenshot' } : null) : undefined}
                     />
+                  </div>
+                )}
+                {!shotUrl && (
+                  <div className="canvas-empty">
+                    <button
+                      type="button"
+                      className="canvas-upload-btn"
+                      onClick={() => void handleReupload('screenshot')}
+                    >
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                        <path d="M12 16V4" />
+                        <path d="m6 10 6-6 6 6" />
+                        <path d="M4 20h16" />
+                      </svg>
+                      {t('uploadShotEmpty')}
+                    </button>
                   </div>
                 )}
               </div>
@@ -1588,7 +2377,9 @@ export default function CompareWorkbench() {
 
         {drawerOpen && (
           <IssueDrawer
-            issues={(issues ?? []).filter(workMode === 'auto' ? (i) => i.imgSet === 'walk' : isManual)}
+            issues={(issues ?? []).filter(
+              (i) => !isRegion(i) && (workMode === 'auto' ? i.imgSet === 'walk' : isManual(i))
+            )}
             onHighlight={handleFlash}
             onEdit={(issue) => setEditingIssue(issue)}
             onReverify={openReverify}
@@ -1664,6 +2455,18 @@ export default function CompareWorkbench() {
         />
       )}
 
+      {/* 区域框备注弹窗：备注选填，随区域发给 AI 作为补充校验要求；可在此删除区域框 */}
+      {regionEditing && (
+        <RegionNoteModal
+          regionNo={regionNoOf(regionEditing)}
+          note={regionEditing.description}
+          running={regionRunning.has(regionEditing.id)}
+          onSave={handleRegionSave}
+          onDelete={handleRegionDelete}
+          onCancel={() => setRegionEditing(null)}
+        />
+      )}
+
       {reverifyIssue && (
         <ReverifyModal
           issue={reverifyIssue}
@@ -1680,6 +2483,14 @@ export default function CompareWorkbench() {
             setEditPageOpen(false)
           }}
           onCancel={() => setEditPageOpen(false)}
+          onDelete={async () => {
+            const ok = await confirmDialog({ message: tr('deletePageConfirm', 'pageGrid', { name: page.pageName }), tone: 'danger' })
+            if (!ok) return
+            await softDeletePages([page.id])
+            setEditPageOpen(false)
+            navigate(backTarget)
+            showToast(tr('movedToTrash', 'common'), { tone: 'info' })
+          }}
         />
       )}
 
@@ -1731,11 +2542,15 @@ export default function CompareWorkbench() {
         <SkillPickModal
           skills={skills}
           initial={pickedSkillIds}
+          regions={regions.map((r) => ({ id: r.id }))}
+          targetedAvailable={workMode === 'manual'}
           onCancel={() => setSkillPickOpen(false)}
-          onConfirm={(ids) => {
+          onConfirm={(ids, targeted) => {
             setPickedSkillIds(ids)
             setSkillPickOpen(false)
-            void runAIAnnotate(ids)
+            // 勾选定点模式：按画板上框选的全部 AI 定点区走查；否则走原有全图识别（两套逻辑互不影响）
+            if (targeted) void runRegionAnalysis(regions.map((r) => r.id), ids)
+            else void runAIAnnotate(ids)
           }}
         />
       )}
@@ -1758,20 +2573,29 @@ export default function CompareWorkbench() {
   )
 }
 
-/** AI 识别前的技能选择弹窗：SkillHub 技能多选，确认后作为走查指引注入 */
+/** AI 识别前的技能选择弹窗：SkillHub 技能多选，确认后作为走查指引注入；
+ *  可勾选「根据手动标注区域进行对比走查」进入定点分析模式：只校验画板上框选的全部区域，不做全图识别（无需自选区域） */
 function SkillPickModal({
   skills,
   initial,
+  regions,
+  targetedAvailable,
   onConfirm,
   onCancel
 }: {
   skills: SkillItemLite[]
   initial: string[]
-  onConfirm: (ids: string[]) => void
+  /** 画布上已框选的 AI 定点区（空数组 = 尚未框选：定点选项置灰并提示先框选）；勾选定点模式即分析全部区域 */
+  regions: { id: string }[]
+  /** 是否展示定点分析入口：仅手动标注 tab（区域框只在手动双图上创建） */
+  targetedAvailable: boolean
+  onConfirm: (ids: string[], targeted: boolean) => void
   onCancel: () => void
 }) {
   const { t } = useTranslation('compareWorkbench')
   const [picked, setPicked] = useState<string[]>(initial)
+  /** 定点分析模式：勾选后只校验画板上框选的全部 AI 定点区，不做全图识别 */
+  const [targeted, setTargeted] = useState(false)
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -1784,11 +2608,36 @@ function SkillPickModal({
   const toggle = (id: string): void =>
     setPicked((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
 
+  const confirm = () => {
+    if (targeted && !regions.length) return
+    onConfirm(picked, targeted)
+  }
+
   return (
     <div className="modal-mask" onMouseDown={(e) => e.target === e.currentTarget && onCancel()}>
       <div className="modal">
         <h3>{t('skillPickTitle')}</h3>
         <p className="settings-desc">{t('skillPickDesc')}</p>
+        {/* 定点分析入口：有区域框时可勾选，勾选即按画板上全部 AI 定点区走查；无区域时置灰并提示先框选 */}
+        {targetedAvailable && (
+          <button
+            type="button"
+            className={`skill-pick-item skill-pick-mode${targeted ? ' active' : ''}${regions.length ? '' : ' disabled'}`}
+            onClick={() => regions.length && setTargeted((v) => !v)}
+            title={regions.length ? t('skillPickTargetedHint', { n: regions.length }) : t('regionNeedFirst')}
+          >
+            <span className="skill-pick-check">{targeted ? '✓' : ''}</span>
+            <span className="skill-pick-body">
+              <span className="skill-pick-name">{t('skillPickTargeted')}</span>
+              <span className="skill-pick-desc">
+                {regions.length ? t('skillPickTargetedHint', { n: regions.length }) : t('regionNeedFirst')}
+              </span>
+            </span>
+          </button>
+        )}
+        <div className="skill-pick-section">
+          <span>{t('skillPickSkillsTitle')}</span>
+        </div>
         {skills.length === 0 ? (
           <p className="settings-empty">{t('skillPickEmpty')}</p>
         ) : (
@@ -1817,8 +2666,16 @@ function SkillPickModal({
           <button className="btn-secondary" onClick={onCancel}>
             {t('cancel')}
           </button>
-          <button className="btn-primary" onClick={() => onConfirm(picked)}>
-            {picked.length ? t('startWalkthrough') : t('walkWithoutSkill')}
+          <button
+            className="btn-primary"
+            disabled={targeted && !regions.length}
+            onClick={confirm}
+          >
+            {targeted
+              ? t('startTargeted', { n: regions.length })
+              : picked.length
+                ? t('startWalkthrough')
+                : t('walkWithoutSkill')}
           </button>
         </div>
       </div>
@@ -1861,6 +2718,593 @@ function RunningConfirmModal({
           </button>
           <button className="btn-primary" onClick={onRestart}>
             {t('aiRunningRestart')}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/** ===== 新增对比组弹窗：组名 + 设计稿/开发截图上传 =====
+ *  组 = 页面内实体（CompareGroup），归属当前走查页面；创建成功后 onCreated 切到新组画板。 */
+/** ===== 对比组弹窗共用：双图槽位状态与交互（选择 / 拖拽 / 粘贴 / 移除），创建与修改图片弹窗复用 ===== */
+function useImageSlots() {
+  const { t } = useTranslation('compareWorkbench')
+  const [design, setDesign] = useState<{ relativePath: string; dataUrl?: string } | null>(null)
+  const [screenshot, setScreenshot] = useState<{ relativePath: string; dataUrl?: string } | null>(null)
+  /** 拖拽悬停中的上传位（design / screenshot），用于高亮边框 */
+  const [dragTarget, setDragTarget] = useState<'' | 'design' | 'screenshot'>('')
+  const [err, setErr] = useState('')
+
+  /** 拖入/粘贴的图片落盘：dataUrl 经 saveDataUrl 换取 relativePath（与选择图片同契约） */
+  const applyImage = async (target: 'design' | 'screenshot', dataUrl: string) => {
+    try {
+      const relativePath = await window.electronAPI.saveDataUrl(dataUrl)
+      if (target === 'design') setDesign({ relativePath, dataUrl })
+      else setScreenshot({ relativePath, dataUrl })
+      setErr('')
+    } catch {
+      setErr(t('groupPasteFailed'))
+    }
+  }
+
+  /** 系统对话框选择图片，填充对应上传位 */
+  const pickImage = async (target: 'design' | 'screenshot') => {
+    const result = await window.electronAPI.selectImage()
+    if (!result) return
+    setErr('')
+    if (target === 'design') setDesign(result)
+    else setScreenshot(result)
+  }
+
+  /** 上传位粘贴：剪贴板图片项 → dataURL（点选上传位聚焦后 Cmd/Ctrl+V 触发） */
+  const handleCellPaste = (e: ClipboardEvent<HTMLDivElement>, target: 'design' | 'screenshot') => {
+    const item = Array.from(e.clipboardData?.items ?? []).find((it) => it.type.startsWith('image/'))
+    if (!item) return
+    e.preventDefault()
+    const file = item.getAsFile()
+    if (!file) return
+    const reader = new FileReader()
+    reader.onload = () => {
+      if (typeof reader.result === 'string') void applyImage(target, reader.result)
+    }
+    reader.readAsDataURL(file)
+  }
+
+  /** 上传位拖拽放下：取首个图片文件 → dataURL，与粘贴共用同一落盘管线 */
+  const handleCellDrop = (e: DragEvent<HTMLDivElement>, target: 'design' | 'screenshot') => {
+    e.preventDefault()
+    setDragTarget('')
+    const file = Array.from(e.dataTransfer?.files ?? []).find((f) => f.type.startsWith('image/'))
+    if (!file) return
+    const reader = new FileReader()
+    reader.onload = () => {
+      if (typeof reader.result === 'string') void applyImage(target, reader.result)
+    }
+    reader.readAsDataURL(file)
+  }
+
+  /** 移除指定上传位图片：清空恢复空态 */
+  const removeImage = (target: 'design' | 'screenshot') => {
+    setErr('')
+    if (target === 'design') setDesign(null)
+    else setScreenshot(null)
+  }
+
+  return {
+    design,
+    setDesign,
+    screenshot,
+    setScreenshot,
+    dragTarget,
+    setDragTarget,
+    err,
+    setErr,
+    pickImage,
+    handleCellPaste,
+    handleCellDrop,
+    removeImage
+  }
+}
+
+/** ===== 对比组弹窗共用：单个图片槽位画板（预览 + 右上角移除 + 画板内选择/替换按钮 + 拖拽/粘贴） ===== */
+function GroupImageCell({
+  slots,
+  target,
+  label
+}: {
+  slots: ReturnType<typeof useImageSlots>
+  target: 'design' | 'screenshot'
+  label: string
+}) {
+  const { t } = useTranslation('compareWorkbench')
+  const img = target === 'design' ? slots.design : slots.screenshot
+  return (
+    <div
+      className={`gc-img-cell${slots.dragTarget === target ? ' dragover' : ''}`}
+      tabIndex={0}
+      onPaste={(e) => slots.handleCellPaste(e, target)}
+      onDragOver={(e) => {
+        e.preventDefault()
+        slots.setDragTarget(target)
+      }}
+      onDragLeave={(e) => {
+        // 仅在真正离开整个上传位时取消高亮（子元素间移动会误触发 dragleave）
+        if (!e.currentTarget.contains(e.relatedTarget as Node)) slots.setDragTarget('')
+      }}
+      onDrop={(e) => slots.handleCellDrop(e, target)}
+    >
+      <div className="gc-img-preview">
+        {img ? (
+          <>
+            <img src={img.dataUrl} alt={label} draggable={false} />
+            {/* 右上角移除：清空该上传位恢复空态 */}
+            <button
+              type="button"
+              className="gc-img-remove"
+              title={t('groupRemoveImage')}
+              aria-label={t('groupRemoveImage')}
+              onClick={() => slots.removeImage(target)}
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden>
+                <path d="M18 6 6 18M6 6l12 12" />
+              </svg>
+            </button>
+            {/* 替换图片：嵌入画板底部居中 */}
+            <button type="button" className="btn-secondary gc-img-replace" onClick={() => void slots.pickImage(target)}>
+              {t('groupChangeImage')}
+            </button>
+          </>
+        ) : (
+          <span className="gc-img-empty">
+            {label}
+            <em className="gc-img-hint">{t('groupUploadHint')}</em>
+            <button type="button" className="btn-secondary" onClick={() => void slots.pickImage(target)}>
+              {t('groupChooseImage')}
+            </button>
+          </span>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function GroupCreateModal({
+  pageId,
+  defaultName,
+  onCreated,
+  onCancel
+}: {
+  pageId: string
+  defaultName: string
+  onCreated: (groupId: string) => void
+  onCancel: () => void
+}) {
+  const { t } = useTranslation('compareWorkbench')
+  const slots = useImageSlots()
+  const [name, setName] = useState(defaultName)
+  const [creating, setCreating] = useState(false)
+
+  const create = async () => {
+    const trimmed = name.trim()
+    if (!trimmed) {
+      slots.setErr(t('groupNeedName'))
+      return
+    }
+    if (!slots.design || !slots.screenshot) {
+      slots.setErr(t('groupNeedImages'))
+      return
+    }
+    setCreating(true)
+    try {
+      const id = genId()
+      await db.compareGroups.add({
+        id,
+        pageId,
+        name: trimmed,
+        designImagePath: slots.design.relativePath,
+        screenshotPath: slots.screenshot.relativePath,
+        createdAt: Date.now()
+      })
+      showToast(t('groupCreatedToast', { name: trimmed }), { tone: 'success' })
+      onCreated(id)
+    } catch (e) {
+      slots.setErr(String(e))
+      setCreating(false)
+    }
+  }
+
+  return (
+    <div className="modal-mask" onClick={() => !creating && onCancel()}>
+      <div className="modal" onClick={(e) => e.stopPropagation()}>
+        <h3>{t('groupCreateTitle')}</h3>
+        <p className="settings-desc">{t('groupCreateDesc')}</p>
+        <div className="field-row" style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
+          <label className="field-label" style={{ minWidth: 70 }}>
+            {t('groupNameLabel')}
+          </label>
+          <input
+            className="input"
+            value={name}
+            autoFocus
+            maxLength={60}
+            onChange={(e) => {
+              setName(e.target.value)
+              slots.setErr('')
+            }}
+            placeholder={t('groupNamePlaceholder')}
+          />
+        </div>
+        <div className="field-row" style={{ display: 'flex', gap: 12, marginBottom: 12 }}>
+          <GroupImageCell slots={slots} target="design" label={t('groupDesignLabel')} />
+          <GroupImageCell slots={slots} target="screenshot" label={t('groupShotLabel')} />
+        </div>
+        {slots.err && <p className="gc-error">{slots.err}</p>}
+        <div className="modal-actions">
+          <span className="modal-spacer" />
+          <button type="button" className="btn-secondary" onClick={onCancel} disabled={creating}>
+            {tr('cancel', 'common')}
+          </button>
+          <button type="button" className="btn-primary" onClick={() => void create()} disabled={creating}>
+            {creating ? t('groupCreating') : t('groupCreateBtn')}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/** ===== 修改对比组图片弹窗：组标签右键菜单「修改图片」触发；预填当前组双图，保存更新组记录 ===== */
+function GroupEditImagesModal({ group, onCancel }: { group: CompareGroup; onCancel: () => void }) {
+  const { t } = useTranslation('compareWorkbench')
+  const slots = useImageSlots()
+  const [saving, setSaving] = useState(false)
+
+  // 初始读取当前组双图（模块级缓存命中则跳过 IPC，首帧即显）
+  useEffect(() => {
+    let alive = true
+    void (async () => {
+      const load = async (relPath: string): Promise<{ relativePath: string; dataUrl?: string }> => {
+        const cached = imageDataUrlCache.get(relPath)
+        const dataUrl = cached ?? (await window.electronAPI.readImage(relPath)) ?? undefined
+        if (!cached && dataUrl) imageDataUrlCache.set(relPath, dataUrl)
+        return { relativePath: relPath, dataUrl }
+      }
+      const [d, s] = await Promise.all([
+        group.designImagePath ? load(group.designImagePath) : Promise.resolve(null),
+        group.screenshotPath ? load(group.screenshotPath) : Promise.resolve(null)
+      ])
+      if (!alive) return
+      if (d) slots.setDesign(d)
+      if (s) slots.setScreenshot(s)
+    })()
+    return () => {
+      alive = false
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [group.id])
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onCancel()
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onCancel])
+
+  const save = async () => {
+    if (!slots.design || !slots.screenshot) {
+      slots.setErr(t('groupNeedImages'))
+      return
+    }
+    setSaving(true)
+    try {
+      await db.compareGroups.update(group.id, {
+        designImagePath: slots.design.relativePath,
+        screenshotPath: slots.screenshot.relativePath
+      })
+      showToast(t('groupSavedToast'), { tone: 'success' })
+      onCancel()
+    } catch (e) {
+      slots.setErr(String(e))
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="modal-mask" onClick={() => !saving && onCancel()}>
+      <div className="modal" onClick={(e) => e.stopPropagation()}>
+        <h3>{t('editImagesTitle', { name: group.name })}</h3>
+        <p className="settings-desc">{t('groupCreateDesc')}</p>
+        <div className="field-row" style={{ display: 'flex', gap: 12, marginBottom: 12 }}>
+          <GroupImageCell slots={slots} target="design" label={t('groupDesignLabel')} />
+          <GroupImageCell slots={slots} target="screenshot" label={t('groupShotLabel')} />
+        </div>
+        {slots.err && <p className="gc-error">{slots.err}</p>}
+        <div className="modal-actions">
+          <span className="modal-spacer" />
+          <button type="button" className="btn-secondary" onClick={onCancel} disabled={saving}>
+            {tr('cancel', 'common')}
+          </button>
+          <button type="button" className="btn-primary" onClick={() => void save()} disabled={saving}>
+            {tr('save', 'common')}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/** ===== 新增对比组弹窗（自动走查域）：组名 + Figma 链接 + 开发页面链接（不传图），创建 auto 域组 ===== */
+function GroupCreateAutoModal({
+  pageId,
+  defaultName,
+  onCreated,
+  onCancel
+}: {
+  pageId: string
+  defaultName: string
+  onCreated: (groupId: string) => void
+  onCancel: () => void
+}) {
+  const { t } = useTranslation('compareWorkbench')
+  const [name, setName] = useState(defaultName)
+  const [figmaUrl, setFigmaUrl] = useState('')
+  const [devUrl, setDevUrl] = useState('')
+  const [err, setErr] = useState('')
+  const [creating, setCreating] = useState(false)
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onCancel()
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onCancel])
+
+  const create = async () => {
+    const trimmed = name.trim()
+    const fig = figmaUrl.trim()
+    const dev = devUrl.trim()
+    if (!trimmed) {
+      setErr(t('groupNeedName'))
+      return
+    }
+    if (!fig) {
+      setErr(t('autoNeedFigma'))
+      return
+    }
+    if (!dev) {
+      setErr(t('autoNeedDev'))
+      return
+    }
+    setCreating(true)
+    try {
+      const id = genId()
+      await db.compareGroups.add({
+        id,
+        pageId,
+        name: trimmed,
+        mode: 'auto',
+        figmaUrl: fig,
+        devUrl: dev,
+        createdAt: Date.now()
+      })
+      showToast(t('groupCreatedToast', { name: trimmed }), { tone: 'success' })
+      onCreated(id)
+    } catch (e) {
+      setErr(String(e))
+      setCreating(false)
+    }
+  }
+
+  return (
+    <div className="modal-mask" onClick={() => !creating && onCancel()}>
+      <div className="modal" onClick={(e) => e.stopPropagation()}>
+        <h3>{t('autoCreateTitle')}</h3>
+        <p className="settings-desc">{t('autoCreateDesc')}</p>
+        <div className="field-row" style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
+          <label className="field-label" style={{ minWidth: 70 }}>
+            {t('groupNameLabel')}
+          </label>
+          <input
+            className="input"
+            value={name}
+            autoFocus
+            maxLength={60}
+            onChange={(e) => {
+              setName(e.target.value)
+              setErr('')
+            }}
+            placeholder={t('groupNamePlaceholder')}
+          />
+        </div>
+        <div className="field-row" style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
+          <label className="field-label" style={{ minWidth: 70 }}>
+            {t('autoFigmaLabel')}
+          </label>
+          <input
+            className="input"
+            value={figmaUrl}
+            onChange={(e) => {
+              setFigmaUrl(e.target.value)
+              setErr('')
+            }}
+            placeholder={t('autoFigmaPlaceholder')}
+          />
+        </div>
+        <div className="field-row" style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
+          <label className="field-label" style={{ minWidth: 70 }}>
+            {t('autoDevLabel')}
+          </label>
+          <input
+            className="input"
+            value={devUrl}
+            onChange={(e) => {
+              setDevUrl(e.target.value)
+              setErr('')
+            }}
+            placeholder={t('autoDevPlaceholder')}
+          />
+        </div>
+        {err && <p className="gc-error">{err}</p>}
+        <div className="modal-actions">
+          <span className="modal-spacer" />
+          <button type="button" className="btn-secondary" onClick={onCancel} disabled={creating}>
+            {tr('cancel', 'common')}
+          </button>
+          <button type="button" className="btn-primary" onClick={() => void create()} disabled={creating}>
+            {creating ? t('groupCreating') : t('groupCreateBtn')}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/** ===== 编辑 auto 组链接弹窗：组标签右键菜单「编辑链接」触发；预填组内 Figma/开发链接，保存更新组记录 ===== */
+function GroupEditLinksModal({ group, onCancel }: { group: CompareGroup; onCancel: () => void }) {
+  const { t } = useTranslation('compareWorkbench')
+  const [figmaUrl, setFigmaUrl] = useState(group.figmaUrl ?? '')
+  const [devUrl, setDevUrl] = useState(group.devUrl ?? '')
+  const [err, setErr] = useState('')
+  const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onCancel()
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onCancel])
+
+  const save = async () => {
+    const fig = figmaUrl.trim()
+    const dev = devUrl.trim()
+    if (!fig) {
+      setErr(t('autoNeedFigma'))
+      return
+    }
+    if (!dev) {
+      setErr(t('autoNeedDev'))
+      return
+    }
+    setSaving(true)
+    try {
+      await db.compareGroups.update(group.id, { figmaUrl: fig, devUrl: dev })
+      showToast(t('groupSavedToast'), { tone: 'success' })
+      onCancel()
+    } catch (e) {
+      setErr(String(e))
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="modal-mask" onClick={() => !saving && onCancel()}>
+      <div className="modal" onClick={(e) => e.stopPropagation()}>
+        <h3>{t('editLinksTitle', { name: group.name })}</h3>
+        <p className="settings-desc">{t('autoCreateDesc')}</p>
+        <div className="field-row" style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
+          <label className="field-label" style={{ minWidth: 70 }}>
+            {t('autoFigmaLabel')}
+          </label>
+          <input
+            className="input"
+            value={figmaUrl}
+            autoFocus
+            onChange={(e) => {
+              setFigmaUrl(e.target.value)
+              setErr('')
+            }}
+            placeholder={t('autoFigmaPlaceholder')}
+          />
+        </div>
+        <div className="field-row" style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
+          <label className="field-label" style={{ minWidth: 70 }}>
+            {t('autoDevLabel')}
+          </label>
+          <input
+            className="input"
+            value={devUrl}
+            onChange={(e) => {
+              setDevUrl(e.target.value)
+              setErr('')
+            }}
+            placeholder={t('autoDevPlaceholder')}
+          />
+        </div>
+        {err && <p className="gc-error">{err}</p>}
+        <div className="modal-actions">
+          <span className="modal-spacer" />
+          <button type="button" className="btn-secondary" onClick={onCancel} disabled={saving}>
+            {tr('cancel', 'common')}
+          </button>
+          <button type="button" className="btn-primary" onClick={() => void save()} disabled={saving}>
+            {tr('save', 'common')}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/** ===== 重命名对比组弹窗：仅改组名；与同页其他组重名时提示 ===== */
+function GroupRenameModal({
+  group,
+  existingNames,
+  onCancel
+}: {
+  group: CompareGroup
+  existingNames: string[]
+  onCancel: () => void
+}) {
+  const { t } = useTranslation('compareWorkbench')
+  const [name, setName] = useState(group.name)
+  const [err, setErr] = useState('')
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onCancel()
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onCancel])
+
+  const save = async () => {
+    const trimmed = name.trim()
+    if (!trimmed) {
+      setErr(t('groupRenameNameRequired'))
+      return
+    }
+    if (existingNames.includes(trimmed)) {
+      setErr(t('groupRenameDuplicate'))
+      return
+    }
+    await db.compareGroups.update(group.id, { name: trimmed })
+    onCancel()
+  }
+
+  return (
+    <div className="modal-mask" onMouseDown={(e) => e.target === e.currentTarget && onCancel()}>
+      <div className="modal">
+        <h3>{t('groupRenameTitle')}</h3>
+        <div className="field-row" style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
+          <label className="field-label" style={{ minWidth: 70 }}>
+            {t('groupNameLabel')}
+          </label>
+          <input
+            className="input"
+            value={name}
+            autoFocus
+            maxLength={60}
+            onChange={(e) => {
+              setName(e.target.value)
+              setErr('')
+            }}
+            placeholder={t('groupNamePlaceholder')}
+          />
+        </div>
+        {err && <p className="gc-error">{err}</p>}
+        <div className="modal-actions">
+          <span className="modal-spacer" />
+          <button type="button" className="btn-secondary" onClick={onCancel}>
+            {tr('cancel', 'common')}
+          </button>
+          <button type="button" className="btn-primary" onClick={() => void save()}>
+            {t('groupRenameSave')}
           </button>
         </div>
       </div>

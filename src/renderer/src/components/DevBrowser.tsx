@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next'
 import type { StyleNode } from '../../../shared/types'
 import { tr } from '../i18n'
 import { getDomCollectScript } from './devCollectScript'
+import { getPickerInjectScript, PICKER_CANCEL_SCRIPT, type PickOutcome } from './devPickerScript'
 
 export interface CaptureResult {
   domRoot: StyleNode
@@ -37,6 +38,14 @@ export interface DevBrowserHandle {
   getWebContentsId: () => number
   /** 在页面内执行 JS 并返回结果（带 30s 超时） */
   evaluate: (code: string) => Promise<unknown>
+  /** 加载指定 URL（自动补协议并校验 http/https，非法地址忽略） */
+  loadUrl: (target: string) => void
+  /** 进入元素拾取模式：注入拾取脚本并等待页内点击/ESC（轮询通道无总超时，宿主可 cancelPick）。
+   *  支持同源 iframe 内元素拾取（坐标换算为顶层文档坐标并带 framePath）；跨源 iframe 拾取外框。
+   *  返回 picked/cancelled；拾取期间整页跳转导致脚本随旧文档销毁时返回 navigated；未挂载抛错 */
+  startPick: () => Promise<PickOutcome>
+  /** 取消进行中的拾取（宿主侧置位，页内监听/高亮由取消脚本清理） */
+  cancelPick: () => void
 }
 
 interface DevBrowserProps {
@@ -44,7 +53,7 @@ interface DevBrowserProps {
   url: string
   /** 视口尺寸（CSS px） */
   viewport: { width: number; height: number }
-  /** 显示缩放（面板宽 / 视口宽，≤1） */
+  /** 显示缩放（元素宽 / 视口宽）：采集面板 ≤1；网页视图与设计画板同视觉比例（可 >1） */
   displayScale: number
   /** 加载失败回调 */
   onFail?: (message: string) => void
@@ -58,6 +67,32 @@ interface DevBrowserProps {
   beforeLoad?: () => Promise<void>
   /** 站内导航回调（did-navigate，自动走查用于登录页检测） */
   onNavigated?: (url: string) => void
+  /** 交互式浏览模式（网页视图）：友好加载失败提示与重试、http(s) 导航守卫；缺省 false 时
+   *  行为与旧版完全一致（隐藏采集链路零改动） */
+  interactive?: boolean
+}
+
+/** 地址/导航 URL 规范化：无协议时补 https://；仅放行 http/https（file:/javascript: 等一律拒绝，返回 null） */
+export function normalizeWebUrl(input: string): string | null {
+  const raw = input.trim()
+  if (!raw) return null
+  const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw) ? raw : `https://${raw}`
+  try {
+    const u = new URL(candidate)
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.toString() : null
+  } catch {
+    return null
+  }
+}
+
+/** 常见加载失败错误码 → 文案 key（interactive 浏览模式友好提示；未命中回退通用文案） */
+const LOAD_ERR_KEYS: Record<number, string> = {
+  [-105]: 'errDns',
+  [-7]: 'errTimeout',
+  [-102]: 'errRefused',
+  [-101]: 'errReset',
+  [-109]: 'errUnreachable',
+  [-321]: 'errSsl'
 }
 
 const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
@@ -553,7 +588,7 @@ async function captureTallPage(
  * 且 attach 完成前调用 loadURL 会触发同步 IPC 死锁（白屏卡死），必须等 did-attach。
  */
 const DevBrowser = forwardRef<DevBrowserHandle, DevBrowserProps>(function DevBrowser(
-  { url, viewport, displayScale, onFail, onLoadingChange, hideBar, hideScrollbar, beforeLoad, onNavigated },
+  { url, viewport, displayScale, onFail, onLoadingChange, hideBar, hideScrollbar, beforeLoad, onNavigated, interactive = false },
   ref
 ) {
   const { t } = useTranslation('devBrowser')
@@ -591,6 +626,16 @@ const DevBrowser = forwardRef<DevBrowserHandle, DevBrowserProps>(function DevBro
   /** 视口 ref：dom-ready 加载期布局校正用（同上，effect 注册时闭包会过期） */
   const viewportRef = useRef(viewport)
   viewportRef.current = viewport
+
+  /** interactive 浏览模式 ref：事件回调（deps [t] 的挂载 effect）内取值，避免陈旧闭包 */
+  const interactiveRef = useRef(interactive)
+  interactiveRef.current = interactive
+  /** 拾取进行中标记：startPick 轮询循环 / cancelPick 置位（兼单飞守卫） */
+  const pickingRef = useRef(false)
+  // 组件卸载时终止拾取轮询（否则循环引用已卸载的 webview 永不退出）
+  useEffect(() => () => {
+    pickingRef.current = false
+  }, [])
 
   /** guest 内容缩放 = 显示缩放：webview 元素已按视觉尺寸摆放（无 transform），guest 布局宽
    * = 元素宽 / zoom 恒等于设计视口宽；仅缩放渲染密度，不改变布局与 DOM 坐标 */
@@ -742,8 +787,16 @@ const DevBrowser = forwardRef<DevBrowserHandle, DevBrowserProps>(function DevBro
           return
         }
       }
-      const msg =
-        e.errorCode === -2
+      const msg = interactiveRef.current
+        ? e.errorCode in LOAD_ERR_KEYS
+          ? t(LOAD_ERR_KEYS[e.errorCode])
+          : e.errorCode >= -209 && e.errorCode <= -200
+            ? t('errCert')
+            : t('loadFailedCode', {
+                code: e.errorCode,
+                description: e.errorDescription || t('checkUrlNetwork')
+              })
+        : e.errorCode === -2
           ? t('loadFailedNetwork')
           : t('loadFailedCode', {
               code: e.errorCode,
@@ -752,12 +805,35 @@ const DevBrowser = forwardRef<DevBrowserHandle, DevBrowserProps>(function DevBro
       failLoad(msg)
       onFail?.(msg)
     }
+    // interactive 浏览模式：http(s) 导航守卫（file:/javascript: 等非常规协议拦截并提示）
+    const handleWillNavigate = (e: Electron.WillNavigateEvent): void => {
+      if (!interactiveRef.current) return
+      let protocol = ''
+      try {
+        protocol = new URL(e.url).protocol
+      } catch {
+        protocol = ''
+      }
+      if (protocol !== 'http:' && protocol !== 'https:') {
+        e.preventDefault()
+      }
+    }
+    const handleNavigateInPage = (): void => {
+      if (!interactiveRef.current) return
+      try {
+        setCurrentUrl(wv.getURL() || '')
+      } catch {
+        // 未挂载：忽略
+      }
+    }
     wv.addEventListener('did-attach', handleAttach)
     wv.addEventListener('dom-ready', handleDomReady)
     wv.addEventListener('did-start-loading', handleStartLoading)
     wv.addEventListener('did-stop-loading', handleStopLoading)
     wv.addEventListener('did-navigate', handleNavigate)
     wv.addEventListener('did-fail-load', handleFailLoad)
+    wv.addEventListener('will-navigate', handleWillNavigate)
+    wv.addEventListener('did-navigate-in-page', handleNavigateInPage)
     return () => {
       wv.removeEventListener('did-attach', handleAttach)
       wv.removeEventListener('dom-ready', handleDomReady)
@@ -765,6 +841,8 @@ const DevBrowser = forwardRef<DevBrowserHandle, DevBrowserProps>(function DevBro
       wv.removeEventListener('did-stop-loading', handleStopLoading)
       wv.removeEventListener('did-navigate', handleNavigate)
       wv.removeEventListener('did-fail-load', handleFailLoad)
+      wv.removeEventListener('will-navigate', handleWillNavigate)
+      wv.removeEventListener('did-navigate-in-page', handleNavigateInPage)
     }
   }, [t])
 
@@ -807,6 +885,54 @@ const DevBrowser = forwardRef<DevBrowserHandle, DevBrowserProps>(function DevBro
       const webview = webviewRef.current
       if (!webview) return Promise.reject(new Error(t('browserNotCreated')))
       return execJs(webview, code)
+    },
+    loadUrl: (target: string) => {
+      const wv = webviewRef.current
+      const normalized = normalizeWebUrl(target)
+      if (!wv || !normalized) return
+      void doLoad(wv, normalized)
+    },
+    startPick: async () => {
+      const wv = webviewRef.current
+      if (!wv) throw new Error(t('browserNotCreated'))
+      if (pickingRef.current) throw new Error(t('pickBusy'))
+      pickingRef.current = true
+      try {
+        const injectRes = await execJs(wv, getPickerInjectScript())
+        if (injectRes === 'busy') throw new Error(t('pickBusy'))
+        let startUrl = ''
+        try {
+          startUrl = wv.getURL() || ''
+        } catch {
+          startUrl = ''
+        }
+        // 等待点击轮询通道：每次探测都是短 executeJavaScript（不受 execJs 30s 超时约束），
+        // 页内点击/ESC 写入 result 或宿主 cancelPick 置位后退出
+        while (pickingRef.current) {
+          await wait(120)
+          if (!pickingRef.current) break
+          let url = startUrl
+          try {
+            url = wv.getURL() || ''
+          } catch {
+            url = startUrl
+          }
+          // 整页跳转后拾取脚本随旧文档销毁：轮询永远等不到结果，及时中止
+          if (url !== startUrl) return { status: 'navigated' } as PickOutcome
+          const res = await execJs(wv, 'window.__tjWalkPicker ? window.__tjWalkPicker.result : undefined').catch(
+            () => undefined
+          )
+          if (res !== undefined && res !== null) return res as PickOutcome
+        }
+        // 宿主取消：通知页内清理监听/高亮
+        await execJs(wv, PICKER_CANCEL_SCRIPT).catch(() => undefined)
+        return { status: 'cancelled' } as PickOutcome
+      } finally {
+        pickingRef.current = false
+      }
+    },
+    cancelPick: () => {
+      pickingRef.current = false
     },
     runCapture: async (fullPage: boolean, designHeight?: number): Promise<CaptureResult> => {
       const webview = webviewRef.current
@@ -940,7 +1066,8 @@ const DevBrowser = forwardRef<DevBrowserHandle, DevBrowserProps>(function DevBro
 
   return (
     <div className="dev-browser">
-      {!hideBar && (
+      {/* 走查网页视图不需要顶部导航条/地址栏（按需求移除）：非交互采集模式下仍保留旧地址条 */}
+      {!interactive && !hideBar && (
         <div className="dev-browser-bar">
           <span className={`dev-browser-dot ${loading ? 'loading' : ''}`} />
           <span className="dev-browser-url" title={currentUrl}>
@@ -971,7 +1098,25 @@ const DevBrowser = forwardRef<DevBrowserHandle, DevBrowserProps>(function DevBro
           }}
         />
         {!url && <div className="dev-browser-empty">{t('emptyUrlHint')}</div>}
-        {error && <div className="dev-browser-error">{error}</div>}
+        {error && (
+          <div className="dev-browser-error">
+            <span className="dev-browser-error-msg">{error}</span>
+            {interactive && (
+              <button
+                type="button"
+                className="dev-browser-error-act"
+                onClick={() => {
+                  const target = requestedUrlRef.current || currentUrl
+                  const wv = webviewRef.current
+                  if (target && target !== 'about:blank' && wv) void doLoad(wv, target)
+                  else webviewRef.current?.reload()
+                }}
+              >
+                {t('retryLoad')}
+              </button>
+            )}
+          </div>
+        )}
       </div>
     </div>
   )

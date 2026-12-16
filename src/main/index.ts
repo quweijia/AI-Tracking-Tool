@@ -7,7 +7,7 @@ import { registerDockIconHandlers, restoreDockIcon } from './dockIcon'
 /**
  * 开发模式下将用户数据（图片、配置）放在项目 data/ 目录，
  * 便于查看与重置；打包后使用系统默认 userData 目录。
- * 注意：Electron 官方二进制被重命名（如 Electron.app → AI 走查工具.app）后
+ * 注意：Electron 官方二进制被重命名（如 Electron.app → 视序 - AI 走查工作台.app）后
  * isPackaged 会误判为 true，故叠加「可执行文件位于 node_modules」这一
  * 开发环境特征，保证开发时 userData 恒定指向项目 data/。
  */
@@ -19,12 +19,12 @@ if (!app.isPackaged || process.execPath.includes('node_modules')) {
 type MenuLang = 'zh-CN' | 'en-US'
 const MENU_STR: Record<MenuLang, Record<string, string>> = {
   'zh-CN': {
-    appName: 'AI 走查工具',
-    about: '关于 AI 走查工具',
-    hide: '隐藏 AI 走查工具',
+    appName: '视序 - AI 走查工作台',
+    about: '关于 视序 - AI 走查工作台',
+    hide: '隐藏 视序 - AI 走查工作台',
     hideOthers: '隐藏其他',
     unhide: '全部显示',
-    quit: '退出 AI 走查工具',
+    quit: '退出 视序 - AI 走查工作台',
     quitShort: '退出',
     file: '文件',
     close: '关闭窗口',
@@ -52,12 +52,12 @@ const MENU_STR: Record<MenuLang, Record<string, string>> = {
     visitAuthor: '访问作者主页'
   },
   'en-US': {
-    appName: 'AI Walkthrough',
-    about: 'About AI Walkthrough',
-    hide: 'Hide AI Walkthrough',
+    appName: 'ShiXu - AI Walkthrough Workbench',
+    about: 'About ShiXu - AI Walkthrough Workbench',
+    hide: 'Hide ShiXu - AI Walkthrough Workbench',
     hideOthers: 'Hide Others',
     unhide: 'Show All',
-    quit: 'Quit AI Walkthrough',
+    quit: 'Quit ShiXu - AI Walkthrough Workbench',
     quitShort: 'Quit',
     file: 'File',
     close: 'Close Window',
@@ -228,7 +228,7 @@ function createWindow(): void {
     minHeight: 700,
     show: false,
     autoHideMenuBar: false,
-    title: 'AI 走查工具',
+    title: '视序 - AI 走查工作台',
     // 隐藏原生标题栏，窗口控制按钮由渲染层自绘：
     // macOS 用 hiddenInset + 左侧自绘红绿灯（trafficLightPosition 仅 mac 生效）；
     // Windows 用 hidden 移除系统标题栏（避免与自绘顶栏叠成双层），右上角自绘三按钮
@@ -296,8 +296,8 @@ process.on('unhandledRejection', (reason) => {
   console.error('[MAIN] 未处理的 Promise 拒绝:', reason)
 })
 
-// 开发模式下进程名显示为「AI 走查工具」（打包版由 electron-builder 的 productName 决定）
-app.setName('AI 走查工具')
+// 开发模式下进程名显示为「视序 - AI 走查工作台」（打包版由 electron-builder 的 productName 决定）
+app.setName('视序 - AI 走查工作台')
 
 // macOS + sandbox 环境下 webviewTag 的 Network Service 偶发崩溃，
 // 禁用 NetworkServiceInProcess 使其运行在独立进程中，崩溃后自动重启而不带倒主进程
@@ -312,7 +312,7 @@ app.commandLine.appendSwitch('no-sandbox')
 app.commandLine.appendSwitch('disable-gpu-sandbox')
 app.commandLine.appendSwitch('disable-software-rasterizer')
 
-// 第二实例触达时聚焦已有窗口（dock 保持单个「AI 走查工具」图标）
+// 第二实例触达时聚焦已有窗口（dock 保持单个「视序 - AI 走查工作台」图标）
 function focusExistingWindow(): void {
   if (win) {
     if (win.isMinimized()) win.restore()

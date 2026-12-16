@@ -20,5 +20,10 @@ export default {
   // Section collapse headers
   foldersSection: 'Folders',
   pagesSection: 'Pages',
+  // Acceptance status filter + card badge
+  filterAll: 'All',
+  filterAccepted: 'Accepted',
+  filterPending: 'Pending',
+  acceptedBadge: 'Accepted',
   deleteSelected: 'Delete selected'
 }

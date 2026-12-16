@@ -204,7 +204,10 @@ export function registerBrowserHandlers(): void {
   ipcMain.handle('report:openSystem', async (_e, filePath: string): Promise<{ ok: boolean; message: string }> => {
     try {
       if (!filePath?.trim()) return { ok: false, message: '缺少报告文件路径' }
-      await shell.openExternal(pathToFileURL(filePath.trim()).href)
+      // 源文件已被删除/移动时不再打开，直接提示重新导出
+      const p = filePath.trim()
+      if (!existsSync(p)) return { ok: false, message: '报告文件已删除或已移动，请重新导出' }
+      await shell.openExternal(pathToFileURL(p).href)
       return { ok: true, message: '已在系统浏览器打开' }
     } catch (err) {
       return { ok: false, message: err instanceof Error ? err.message : String(err) }
@@ -213,7 +216,10 @@ export function registerBrowserHandlers(): void {
   // 分析报告：用内置浏览器弹窗打开本地导出的 HTML 报告文件
   ipcMain.handle('report:openBuiltin', (_e, filePath: string) => {
     if (!filePath?.trim()) return { ok: false, message: '缺少报告文件路径' }
-    return openDevBrowserPopup(pathToFileURL(filePath.trim()).href)
+    // 源文件已被删除/移动时不再弹出内置浏览器，直接提示重新导出
+    const p = filePath.trim()
+    if (!existsSync(p)) return { ok: false, message: '报告文件已删除或已移动，请重新导出' }
+    return openDevBrowserPopup(pathToFileURL(p).href)
   })
   // 导出历史：在系统文件管理器（Finder/资源管理器）中定位报告文件。
   // 文件不存在（被手动删除/移动）时兜底打开其所在目录，避免静默无反应

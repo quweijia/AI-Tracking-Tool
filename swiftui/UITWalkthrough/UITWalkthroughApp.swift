@@ -21,7 +21,7 @@ struct UITWalkthroughApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("UI 走查工具") {
+        WindowGroup("视序 - AI 走查工作台") {
             RootView()
                 .modelContainer(container)
         }

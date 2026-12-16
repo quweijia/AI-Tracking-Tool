@@ -134,25 +134,46 @@ export default function IssueEditorModal({ issue, mode, onSave, onDelete, onCanc
   const [catWarn, setCatWarn] = useState(false)
   /** 本会话新增的附件原图路径：取消保存时清理磁盘，保存后保留 */
   const addedRelPathsRef = useRef(new Set<string>())
+  /** 本会话删除的已有附件原图路径：点保存落库后才真正删磁盘，取消/直接关闭时保留（删除不生效） */
+  const pendingDeleteRef = useRef(new Set<string>())
 
-  // 取消保存：清理本会话新增且仍在列表中的附件原图（fire-and-forget，失败不阻塞关闭）
+  // 取消保存：清理本会话新增且仍在列表中的附件原图；标记删除的已有附件磁盘保留（删除不生效），fire-and-forget
   const handleCancel = useCallback((): void => {
     const stale = attachments.filter((a) => addedRelPathsRef.current.has(a.relPath)).map((a) => a.relPath)
     addedRelPathsRef.current.clear()
+    pendingDeleteRef.current.clear()
     if (stale.length) window.electronAPI.deleteAttachments(stale).catch(() => undefined)
     onCancel()
   }, [attachments, onCancel])
 
-  // Esc 关闭：预览打开时先关预览，否则走取消清理
+  /** 大图预览翻页：沿附件列表切上一张/下一张（首尾循环），原图由现有 effect 按需加载 */
+  const stepPreview = useCallback(
+    (dir: number): void => {
+      setPreview((cur) => {
+        if (!cur || attachments.length < 2) return cur
+        const idx = attachments.findIndex((a) => a.id === cur.id)
+        if (idx < 0) return cur
+        return attachments[(idx + dir + attachments.length) % attachments.length]
+      })
+    },
+    [attachments]
+  )
+
+  // Esc 关闭：预览打开时先关预览（←/→ 可翻页），否则走取消清理
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (preview) {
+        if (e.key === 'Escape') setPreview(null)
+        else if (e.key === 'ArrowLeft') stepPreview(-1)
+        else if (e.key === 'ArrowRight') stepPreview(1)
+        return
+      }
       if (e.key !== 'Escape') return
-      if (preview) setPreview(null)
-      else handleCancel()
+      handleCancel()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [preview, handleCancel])
+  }, [preview, handleCancel, stepPreview])
 
   // 预览打开时按需加载原图
   useEffect(() => {
@@ -244,11 +265,16 @@ export default function IssueEditorModal({ issue, mode, onSave, onDelete, onCanc
     await addAttachments([{ fileName: `capture-${Date.now()}.png`, dataUrl: r.dataUrl }], 'capture')
   }
 
-  /** 删除附件：立即清理磁盘原图（保存前删除视为放弃，不做恢复） */
+  /** 删除附件：先从列表移除；已有附件暂存待删，点保存落库后才真正删磁盘（未保存关闭时原图保留，删除不生效） */
   const handleRemove = (att: IssueAttachment): void => {
     setAttachments((prev) => prev.filter((a) => a.id !== att.id))
-    addedRelPathsRef.current.delete(att.relPath)
-    window.electronAPI.deleteAttachments([att.relPath]).catch(() => undefined)
+    if (addedRelPathsRef.current.has(att.relPath)) {
+      // 本会话新增且未保存过的附件：直接删磁盘（取消清理同口径）
+      addedRelPathsRef.current.delete(att.relPath)
+      window.electronAPI.deleteAttachments([att.relPath]).catch(() => undefined)
+    } else {
+      pendingDeleteRef.current.add(att.relPath)
+    }
     if (preview?.id === att.id) setPreview(null)
   }
 
@@ -515,6 +541,10 @@ export default function IssueEditorModal({ issue, mode, onSave, onDelete, onCanc
                   ...(issue.shape === 'measure' ? { measureValue: measureValue.trim() || undefined } : {}),
                   attachments
                 })
+                // 保存确认：落库后统一清理标记删除的附件原图
+                const removed = Array.from(pendingDeleteRef.current)
+                pendingDeleteRef.current.clear()
+                if (removed.length) window.electronAPI.deleteAttachments(removed).catch(() => undefined)
               }}
             >
               {t('save')}
@@ -523,15 +553,36 @@ export default function IssueEditorModal({ issue, mode, onSave, onDelete, onCanc
         </div>
       </div>
 
-      {/* 大图预览遮罩（点击空白 / Esc 关闭） */}
+      {/* 大图预览遮罩（点击空白 / Esc 关闭，←/→ 或两侧按钮多图翻页） */}
       {preview && (
         <div className="modal-mask attach-preview-mask" onMouseDown={(e) => e.target === e.currentTarget && setPreview(null)}>
-          {previewDataUrl ? (
-            <img className="attach-preview-img" src={previewDataUrl} alt={preview.fileName} />
-          ) : (
-            <div className="attach-preview-loading">{t('attachLoading')}</div>
-          )}
-          <div className="attach-preview-name">{preview.fileName}</div>
+          {(() => {
+            const previewIdx = attachments.findIndex((a) => a.id === preview.id)
+            const multi = attachments.length > 1 && previewIdx >= 0
+            return (
+              <>
+                {previewDataUrl ? (
+                  <img className="attach-preview-img" src={previewDataUrl} alt={preview.fileName} />
+                ) : (
+                  <div className="attach-preview-loading">{t('attachLoading')}</div>
+                )}
+                <div className="attach-preview-name">
+                  {preview.fileName}
+                  {multi ? ` · ${previewIdx + 1}/${attachments.length}` : ''}
+                </div>
+                {multi && (
+                  <>
+                    <button type="button" className="attach-preview-nav prev" title="←" onClick={() => stepPreview(-1)}>
+                      ‹
+                    </button>
+                    <button type="button" className="attach-preview-nav next" title="→" onClick={() => stepPreview(1)}>
+                      ›
+                    </button>
+                  </>
+                )}
+              </>
+            )
+          })()}
         </div>
       )}
     </>

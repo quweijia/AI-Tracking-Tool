@@ -18,6 +18,7 @@ export default {
   delete: '删除',
   cancel: '取消',
   save: '保存',
+  locateBtn: '在网页中定位',
   cat_prototype: '原型说明',
   cat_spacing: '间距规范',
   cat_typography: '文字排版',

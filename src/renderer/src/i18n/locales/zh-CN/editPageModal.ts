@@ -13,5 +13,6 @@ export default {
   devUrlLabel: '开发环境页面 URL（可选，自动走查用）',
   devUrlPlaceholder: '如：http://localhost:5173/login',
   cancel: '取消',
-  save: '保存'
+  save: '保存',
+  deletePage: '删除页面'
 }

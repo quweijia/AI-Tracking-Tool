@@ -34,7 +34,14 @@ export default function FolderModal({ projectId, parentId, folder, onDone, onCan
     if (!t) return undefined
     const key = parentId ?? ''
     return db.folders
-      .filter((f) => f.projectId === projectId && (f.parentId ?? '') === key && f.name === t && f.id !== folder?.id)
+      .filter(
+        (f) =>
+          !f.deletedAt && // 回收站软删文件夹不占用名称（删除时回收站行自动加序号后缀）
+          f.projectId === projectId &&
+          (f.parentId ?? '') === key &&
+          f.name === t &&
+          f.id !== folder?.id
+      )
       .first()
   }, [name, projectId, parentId, folder?.id])
 

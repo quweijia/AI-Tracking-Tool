@@ -295,6 +295,33 @@ function WalkToolIcon({ name }: { name: WalkTool }) {
   }
 }
 
+/** 开发侧视图切换 icon：target=web 浏览器窗口（切到网页），target=shot 图片画板（切回截图） */
+function ViewToggleIcon({ target }: { target: 'web' | 'shot' }) {
+  return target === 'web' ? (
+    <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="9" />
+      <path d="M3 12h18" />
+      <path d="M12 3c2.5 2.4 3.8 5.5 3.8 9s-1.3 6.6-3.8 9c-2.5-2.4-3.8-5.5-3.8-9S9.5 5.4 12 3z" />
+    </svg>
+  ) : (
+    <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <circle cx="9" cy="10" r="2" />
+      <path d="m21 16-3.6-3.6a2 2 0 0 0-2.8 0L7 20" />
+    </svg>
+  )
+}
+
+/** 网页元素拾取 icon：光标箭头 */
+function PickElementIcon() {
+  return (
+    <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M3 3l7.07 16.97 2.51-7.39 7.39-2.51L3 3z" />
+      <path d="M13 13l6 6" />
+    </svg>
+  )
+}
+
 /** 空态插画：浏览器窗口 + 虚线选框 + 光标 + AI 角标（浅蓝渐变风） */
 function EmptyIllustration() {
   return (
@@ -325,7 +352,9 @@ function EmptyIllustration() {
 
 interface AutoWalkPanelProps {
   page: WalkthroughPage
-  /** 现有问题（自动走查仅展示 imgSet='walk' 的结果，与手动标注隔离） */
+  /** 所属对比组（页面内多组对比）：walk 轨产生的 issues 与 AI 任务 stamp 该组 */
+  groupId: string
+  /** 现有问题（自动走查仅展示 imgSet='walk' 的结果，与手动标注隔离；已按组过滤） */
   issues: Issue[]
   /** 自动走查流程结束后回调（切换回手动标注查看结果） */
   onWalkDone?: () => void
@@ -335,6 +364,10 @@ interface AutoWalkPanelProps {
   onExitFocus?: () => void
   /** 自动走查设置区（技能 / 自定义检查 / 统计 / 高级调试行）是否展开，由工作台顶部折叠按钮控制 */
   controlsOpen?: boolean
+  /** 新建页面（仅 Figma 链接 + 开发 URL）跳转而来：挂载后自动发起一次走查，免再点「开始走查」 */
+  autoStartRun?: boolean
+  /** 链接写回目标：page=页面级字段（旧行为）；group=当前 auto 组（多组对比域，链接按组隔离存储） */
+  urlPersist?: 'page' | 'group'
 }
 
 /**
@@ -343,7 +376,7 @@ interface AutoWalkPanelProps {
  * 页面加载完成后自动采集 → Figma 拉设计稿 → AI 视觉走查 + Token 规范校验 + 元素清单校验（可选 a11y）落库，直接出结果；
  * 结构化尺寸 diff 拆为「高级调试」子功能（默认关闭，弹窗手动运行），结果在自动走查 tab 内独立展示（不替换手动上传的双图）。
  */
-export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, onExitFocus, controlsOpen = true }: AutoWalkPanelProps) {
+export default function AutoWalkPanel({ page, groupId, issues, onWalkDone, focusIssue, onExitFocus, controlsOpen = true, autoStartRun = false, urlPersist = 'page' }: AutoWalkPanelProps) {
   const { t } = useTranslation('autoWalkPanel')
   // 弹窗回传监听只注册一次（模块级），页面切换后回传仍可达
   ensureWalkListener()
@@ -364,6 +397,10 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
   const [pendingPairs, setPendingPairs] = useState<PendingPair[] | null>(null)
   /** 内嵌 webview 页面加载完成（自动触发送走查的前提） */
   const [pageLoaded, setPageLoaded] = useState(false)
+  /** pageLoaded 的实时镜像：onLoadingChange 在 React 渲染周期外回调，startWalk 跨 await
+   *  （getConfig + Figma 画板尺寸，可达数秒）恢复时闭包里的 state 是发起那次渲染的旧值
+   *  （autoStart 挂载即发起走查，旧值恒为 false），按 ref 判断才反映真实加载状态 */
+  const pageLoadedRef = useRef(false)
   /** 内嵌采集中（防重复点击） */
   const [embedSending, setEmbedSending] = useState(false)
   /** 内嵌画板中 DevBrowser 句柄（reload / runCapture） */
@@ -453,6 +490,13 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
   /** 结果面板手动标注工具（两画布共用）与共享缩放（设计稿/开发截图同步缩放） */
   const [walkTool, setWalkTool] = useState<WalkTool>('browse')
   const [walkZoom, setWalkZoom] = useState(1)
+  /** 开发侧结果视图：screenshot=开发截图画板（默认，行为与旧版一致）；webview=网页浏览视图（内嵌实时网页，元素拾取前置） */
+  const [devView, setDevView] = useState<'screenshot' | 'webview'>('screenshot')
+  /** 网页视图槽位：开发截图画布区的视口矩形（fixed overlay 定位用；webview DOM 节点不可 reparent，仅改容器定位） */
+  const [webSlotRect, setWebSlotRect] = useState<{ left: number; top: number; width: number; height: number } | null>(null)
+  const shotCanvasBoxRef = useRef<HTMLDivElement | null>(null)
+  /** 元素拾取进行中（网页视图「拾取元素」⇄「取消拾取」，阶段2调试通道） */
+  const [picking, setPicking] = useState(false)
   /** 自动走查撤销/重做历史栈（新增/移动共用，无按钮入口，Cmd/Ctrl+Z 直连；切页清空） */
   const [walkUndoStack, setWalkUndoStack] = useState<WalkHistoryOp[]>([])
   const [walkRedoStack, setWalkRedoStack] = useState<WalkHistoryOp[]>([])
@@ -547,6 +591,7 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
   useEffect(() => {
     setLoadedUrl(page.devUrl ?? '')
     pendingCaptureRef.current = null
+    pageLoadedRef.current = false
     setPageLoaded(false)
   }, [page.devUrl, page.id])
 
@@ -634,8 +679,8 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
       setStructuredChecks(
         normalizeStructuredChecks(c.walkStructuredChecks as Partial<StructuredChecksConfig> | undefined)
       )
-      // 加载技能列表 + 恢复上次选用的技能集（无记录回退全局默认绑定），过滤已删除的技能
-      const skillList = (c.skills as SkillItemLite[] | undefined) ?? []
+      // 加载技能列表 + 恢复上次选用的技能集（无记录回退全局默认绑定），过滤已删除 / 已停用的技能
+      const skillList = ((c.skills as SkillItemLite[] | undefined) ?? []).filter((s) => s.enabled !== false)
       setSkills(skillList)
       const lastIds = readStoredSkillIds(SKILL_LAST_KEY).filter((id) => skillList.some((s) => s.id === id))
       setSkillIds(
@@ -801,6 +846,7 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
     const rows: Issue[] = diffs.map((d, i) => ({
       id: genId(),
       pageId: page.id,
+      groupId,
       targetImage: 'screenshot',
       x: d.rect.x,
       y: d.rect.y,
@@ -826,7 +872,7 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
     for (const v of visualCandidates) {
       const covered = dedupBase.some((s) => s.category === v.category && rectIoU(s, v) > 0.2)
       if (covered) continue
-      rows.push(v)
+      rows.push({ ...v, groupId })
     }
     if (rows.length) {
       await db.issues.bulkAdd(rows)
@@ -869,15 +915,6 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
     setMsg({ ok: true, text: manualWalkDesign ? t('readingManual') : t('readingFigma') })
     try {
       const cfg = await window.electronAPI.getConfig()
-      // AI 任务默认浏览器：系统浏览器仅打开页面浏览，无法自动采集标注
-      if ((cfg['aiDefaultBrowser'] as string | undefined) === 'system') {
-        window.open(devUrl)
-        setMsg({
-          ok: true,
-          text: t('sysBrowserOpened')
-        })
-        return
-      }
       const pat = patFromConfig(cfg)
       if (!pat && !manualWalkDesign) {
         setMsg({ ok: false, text: t('errNoPat') })
@@ -902,17 +939,30 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
         setFigmaWidth(size.width)
         if (size.height) setFigmaHeight(size.height)
       }
-      // 2. 保存连接与 URL（手动设计稿模式不覆盖已存的 Figma 链接），在下方内嵌画板加载页面后自动采集
-      await db.pages.update(
-        page.id,
-        manualWalkDesign ? { devUrl, updatedAt: Date.now() } : { figmaUrl: figUrl, devUrl, updatedAt: Date.now() }
-      )
-      if (devUrl !== loadedUrl) {
+      // 2. 保存连接与 URL（手动设计稿模式不覆盖已存的 Figma 链接），在下方内嵌画板加载页面后自动采集；
+      //    多组对比域写回当前 auto 组（页面级字段不动），旧入口仍写回页面
+      if (urlPersist === 'group') {
+        await db.compareGroups.update(groupId, manualWalkDesign ? { devUrl } : { figmaUrl: figUrl, devUrl })
+      } else {
+        await db.pages.update(
+          page.id,
+          manualWalkDesign ? { devUrl, updatedAt: Date.now() } : { figmaUrl: figUrl, devUrl, updatedAt: Date.now() }
+        )
+      }
+      // 全局标记采集窗口（换 URL / 已加载 / 未加载三路发起共用）：从现在到采集回传之间按钮显示
+      // 「正在走查中」，期间离开再返回也不会落回可重复点击的「开始走查」
+      useAiTasksStore.getState().beginCapture(page.id)
+      // 分支按 ref 判断而非闭包 state：autoStart 在挂载 effect 发起走查，await 画板尺寸期间
+      // L549 effect 已写入 loadedUrl、页面可能已加载完成——按闭包旧值（loadedUrl=''/pageLoaded=false）
+      // 会误入「换 URL」分支：setLoadedUrl 值不变不触发重新加载，pageLoaded 被置 false 后不再有
+      // 加载完成事件 → 待采集守卫永远挂起（按钮卡「正在走查中」、banner 卡「正在读取画板尺寸」）
+      if (devUrl !== loadedUrlRef.current) {
         // 换 URL：重新加载，pageLoaded 后由待采集 effect 接手
         pendingCaptureRef.current = 'walk'
+        pageLoadedRef.current = false
         setPageLoaded(false)
         setLoadedUrl(devUrl)
-      } else if (pageLoaded) {
+      } else if (pageLoadedRef.current) {
         // 同一页面已加载：直接采集
         void runEmbeddedCapture()
       } else {
@@ -926,6 +976,16 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
       setRunning(false)
     }
   }
+
+  // 新建页面直达：autoStartRun=true 挂载即发起一次走查（ref 守卫防重复；前置校验复用 startWalk，
+  // 缺 PAT/Figma 链接等会以消息提示而非静默失败）
+  const autoStartFired = useRef(false)
+  useEffect(() => {
+    if (!autoStartRun || autoStartFired.current) return
+    autoStartFired.current = true
+    void startWalk()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoStartRun])
 
   /** 规范校验违例 → 问题行（描述按当前语言拼装；坐标已归一化 0~1，与画布口径一致） */
   const violationToIssue = (v: SpecViolation, i: number): Issue => {
@@ -1012,6 +1072,8 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
 
   // ===== 采集回传 → 保存双图 → 程序轨校验（Token / 元素清单 / 可选 a11y）→ AI 视觉走查 =====
   const handleCaptured = async (cap: WalkCapture) => {
+    // 采集窗口结束（此后由 AI 任务状态接管按钮进行中显示）
+    useAiTasksStore.getState().endCapture(page.id)
     // 手动上传设计稿模式：跳过 Figma 拉取，直接以上传图作为比对基准（网络受限/未配置时的兜底）
     const manual = manualWalkDesign && !!walkDesignUrl
     setRunning(true)
@@ -1079,7 +1141,7 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
             const oldSpec = walkIssues.filter((i) => i.source === 'spec')
             if (oldSpec.length) await db.issues.bulkDelete(oldSpec.map((i) => i.id))
             specRows = violations.map(violationToIssue)
-            await db.issues.bulkAdd(specRows)
+            await db.issues.bulkAdd(specRows.map((r) => ({ ...r, groupId })))
             void touchPage(page.id)
           }
         }
@@ -1103,7 +1165,7 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
             const oldElement = walkIssues.filter((i) => i.source === 'element')
             if (oldElement.length) await db.issues.bulkDelete(oldElement.map((i) => i.id))
             elementRows = kept.map(elementFindingToIssue)
-            await db.issues.bulkAdd(elementRows)
+            await db.issues.bulkAdd(elementRows.map((r) => ({ ...r, groupId })))
             void touchPage(page.id)
           }
         }
@@ -1119,15 +1181,15 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
             const oldA11y = walkIssues.filter((i) => i.source === 'a11y')
             if (oldA11y.length) await db.issues.bulkDelete(oldA11y.map((i) => i.id))
             a11yRows = findings.map(a11yFindingToIssue)
-            await db.issues.bulkAdd(a11yRows)
+            await db.issues.bulkAdd(a11yRows.map((r) => ({ ...r, groupId })))
             void touchPage(page.id)
           }
         }
       } catch {
         // a11y 检查失败不阻断走查主流程
       }
-      // AI 视觉走查：按自定义检查项注入 prompt，标注设计规范问题
-      const models = (cfg.aiModels as { id: string }[] | undefined) ?? []
+      // AI 视觉走查：按自定义检查项注入 prompt，标注设计规范问题（已停用的模型不参与）
+      const models = ((cfg.aiModels as { id: string; enabled?: boolean }[] | undefined) ?? []).filter((m) => m.enabled !== false)
       const modelId = (cfg.aiDefaultModelId as string | undefined) ?? models[0]?.id ?? ''
       if (!modelId) {
         const progCount = specRows.length + elementRows.length + a11yRows.length
@@ -1138,7 +1200,7 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
         return
       }
       // 注册后台任务：切换页面不影响识别，返回页面时从这里恢复状态
-      taskId = useAiTasksStore.getState().start(page.id, page.projectId, page.pageName, 'auto')
+      taskId = useAiTasksStore.getState().start(page.id, page.projectId, page.pageName, 'auto', groupId)
       setMsg({ ok: true, text: t('aiRunning') })
       // 自动走查技能集：与手动标注页同一套拼接规则，把选中技能转为指引文本注入识别请求
       const skillGuides = buildSkillGuides(skills, skillIds)
@@ -1377,6 +1439,8 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
       const cap = await devBrowserRef.current.runCapture(true, captureTargetHeight)
       void capturedRef.current(cap)
     } catch (err) {
+      // 采集失败：结束采集窗口标记，按钮回落可点击（否则会卡「正在走查中」直到超时）
+      useAiTasksStore.getState().endCapture(page.id)
       setMsg({ ok: false, text: err instanceof Error ? err.message : String(err) })
     } finally {
       setEmbedSending(false)
@@ -1427,12 +1491,13 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
     }
     const devUrl = resolveDevUrl(page.devUrl ?? '')
     if (!devUrl) return
-    if (devUrl !== loadedUrl) {
+    if (devUrl !== loadedUrlRef.current) {
       // 换 URL：重新加载，pageLoaded 后由待采集 effect 接手（shot 模式）
       pendingCaptureRef.current = 'shot'
+      pageLoadedRef.current = false
       setPageLoaded(false)
       setLoadedUrl(devUrl)
-    } else if (pageLoaded) {
+    } else if (pageLoadedRef.current) {
       // 同一页面已加载：直接采集
       void runShotCaptureNow()
     } else {
@@ -1581,6 +1646,7 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
     setMsg({ ok: true, text: t('loginSuccess') })
     const devUrl = resolveDevUrl(pageDevUrlRef.current)
     pendingCaptureRef.current = 'walk'
+    pageLoadedRef.current = false
     setPageLoaded(false)
     if (!devUrl) return
     if (devUrl === loadedUrlRef.current) devBrowserRef.current?.reload()
@@ -1829,6 +1895,7 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
     const issue: Issue = {
       id: genId(),
       pageId: page.id,
+      groupId,
       targetImage: creatingWalk.targetImage,
       x: creatingWalk.rect.x,
       y: creatingWalk.rect.y,
@@ -1859,6 +1926,7 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
     const base = {
       id: genId(),
       pageId: page.id,
+      groupId,
       targetImage,
       x: rect.x,
       y: rect.y,
@@ -1882,10 +1950,12 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
       void db.issues.add(issue)
       pushWalkHistory({ type: 'add', issue })
     } else if (data.colorHex) {
+      // 与 AI 走查吸色同一数据形态：取样色按画布侧写入 sampleA/sampleB，不占用自定义色字段 color——
+      // color 会覆盖报告序号徽章底色与胶囊描边，导致吸色标注与手动标注（按严重度着色）逻辑不一致
       const issue: Issue = {
         ...base,
         shape: 'picker',
-        color: data.colorHex,
+        ...(targetImage === 'design' ? { sampleA: data.colorHex } : { sampleB: data.colorHex }),
         description: t('quickPickerDesc', { hex: data.colorHex }),
         severity: 'suggestion',
         category: 'color'
@@ -1899,10 +1969,171 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
   }
 
   const hasWalkImages = !!(walkDesignUrl && walkShotUrl)
+
+  /** 开发画布槽位测量：网页视图把同一 webview 实例 overlay 到开发截图画布区上，需跟随布局
+   *  变化（窗口缩放/面板滚动/兄弟面板伸缩）实时同步该区域的视口矩形。ResizeObserver 管尺寸、
+   *  window scroll（capture 捕获所有滚动容器）+ resize 管位移，统一 rAF 合帧后测量。
+   *  高度对齐左侧设计稿画板：槽位高取设计图显示高（与设计稿画板等高，画板区下方留白裁掉；
+   *  设计图显示高超过画板区时钳到画板区），设计图加载/缩放经 ResizeObserver 触发重测 */
+  useEffect(() => {
+    const el = shotCanvasBoxRef.current
+    if (!el) return
+    let raf = 0
+    const measure = (): void => {
+      const r = el.getBoundingClientRect()
+      const dimg = designScrollRef.current?.querySelector<HTMLImageElement>('.img-wrap img')
+      const dr = dimg?.getBoundingClientRect()
+      const height = dr && dr.height > 0 ? Math.min(dr.height, r.height) : r.height
+      setWebSlotRect({ left: r.left, top: r.top, width: r.width, height })
+    }
+    const schedule = (): void => {
+      if (raf) return
+      raf = requestAnimationFrame(() => {
+        raf = 0
+        measure()
+      })
+    }
+    measure()
+    const ro = new ResizeObserver(schedule)
+    ro.observe(el)
+    const dimg = designScrollRef.current?.querySelector('.img-wrap img')
+    if (dimg) ro.observe(dimg)
+    window.addEventListener('scroll', schedule, true)
+    window.addEventListener('resize', schedule)
+    return () => {
+      ro.disconnect()
+      window.removeEventListener('scroll', schedule, true)
+      window.removeEventListener('resize', schedule)
+      if (raf) cancelAnimationFrame(raf)
+    }
+  }, [hasWalkImages])
+
+  /** 网页视图激活：开发侧切到「网页」视图且无采集进行中——采集/走查强制回隐匿几何
+   *  （displayScale 回 stageScale），保证截图链路视口与旧版逐像素一致 */
+  const webViewActive = devView === 'webview' && hasWalkImages && !embedSending && !!webSlotRect
+
+  /** 网页视图缩放：与左侧设计稿/截图画板同一视觉比例（画布内容宽 × 共享 zoom ÷ guest 布局宽，
+   *  ≈截图画板 zoom1 时的显示比例）；guest 布局宽仍等于 stageVp 宽（元素宽 / zoom 比例不变，
+   *  setZoomFactor 沿用既有机制），不影响采集坐标系。无导航条留白，页面高超出槽位
+   *  （槽位高 = 设计稿画板显示高）直接裁剪（guest 内部滚轮滚动） */
+  const webFitScale = useMemo(() => {
+    const contentW = shotScrollRef.current?.clientWidth ?? 0
+    if (!webSlotRect || !contentW) return stageScale
+    const s = (contentW * walkZoom) / stageVp.width
+    return Math.max(Math.min(s, 3), 0.05)
+  }, [webSlotRect, walkZoom, stageVp, stageScale])
+
+  /** 网页视图 guest 视口：布局宽固定为采集基准宽（与截图坐标系一致，不改布局），布局高按
+   *  槽位显示高反推（槽位高 ÷ webFitScale）→ webview 元素表面恰好铺满槽位（元素高 =
+   *  guest 视口高 × webFitScale = 槽位高，底部不再露出画板底色）；采集/走查回隐匿几何时
+   *  回 stageVp，截图链路零改动 */
+  const webViewVp = useMemo(
+    () =>
+      webViewActive && webSlotRect && webFitScale > 0
+        ? { width: stageVp.width, height: webSlotRect.height / webFitScale }
+        : stageVp,
+    [webViewActive, webSlotRect, webFitScale, stageVp]
+  )
+
+  /** 采集开始时强制中止拾取：webview 即将回隐匿几何，页内点击不再可达 */
+  useEffect(() => {
+    if (embedSending) devBrowserRef.current?.cancelPick()
+  }, [embedSending])
+
+  /** 元素拾取：hover 高亮 → 点击取元素载荷。docRect 为 guest 文档 px（布局自校正保证
+   *  guest innerWidth == 采集基准宽，与开发截图逻辑坐标系一致），按截图视口宽/整页高
+   *  归一化落库为问题标注（source='manual' + elementSource='picker'，不复用
+   *  source='element'），推入撤销栈、切回截图视图并打开编辑弹窗补充说明 */
+  const handlePick = async (): Promise<void> => {
+    const dev = devBrowserRef.current
+    if (!dev || embedSending) return
+    setPicking(true)
+    try {
+      const out = await dev.startPick()
+      if (out.status === 'picked') {
+        const el = out.element
+        // 归一化基准兜底链（采集缓存重启后失效 / 手动上传设计稿无 Figma 尺寸时也允许拾取，
+        // 落库坐标以拾取时刻文档为真源）：宽 = 采集视口 → Figma 画板宽 → 拾取时刻文档宽
+        // （= guest 布局宽 = 采集基准宽）→ stageVp；高 = 采集整页高 → 截图像素反推文档高 →
+        // 拾取时刻文档高 → 元素底部。高度分母必须是「截图覆盖的文档高」：docSize 为拾取
+        // 时刻文档实际总高，懒加载/动态内容下 ≠ 截图覆盖高，用它归一化标注会整体偏移
+        const vp = lastRunRef.current?.viewport
+        const vpW =
+          vp?.width ??
+          ((figmaWidth && figmaWidth > 0 ? figmaWidth : 0) || el.docSize?.width || stageVp.width)
+        // 截图像素反推：整页截图像素宽 = 采集基准宽 × 像素密度（dpr×zoom），像素高同理
+        // → 覆盖文档高 = 图像素高 × 基准宽 ÷ 图像素宽（采集缓存失效时的截图真源兜底）
+        const shotDocH = walkShotUrl
+          ? await new Promise<number>((resolve) => {
+              const img = new Image()
+              img.onload = () =>
+                resolve(img.naturalWidth > 0 ? (img.naturalHeight * stageVp.width) / img.naturalWidth : 0)
+              img.onerror = () => resolve(0)
+              img.src = walkShotUrl
+            })
+          : 0
+        const vpH = vp?.height || shotDocH || el.docSize?.height || el.docRect.top + el.docRect.height
+        const cl01 = (v: number): number => Math.max(0, Math.min(1, v))
+        const text = el.label || el.text || '—'
+        // 坐标一致性校验：拾取时刻文档尺寸 vs 采集视口（docSize 为拾取时刻原子快照，旧载荷缺失则跳过）。
+        // 不阻断落库——docRect 是拾取时刻真源，仅以警告提示可能的坐标偏差
+        const ds = el.docSize
+        let drift: 'drift' | 'wide' | null = null
+        if (ds) {
+          if (Math.abs(ds.height - vpH) > 2) drift = 'drift'
+          else if (ds.width > vpW + 2 || el.docRect.left + el.docRect.width > vpW + 2) drift = 'wide'
+        }
+        const issue: Issue = {
+          id: genId(),
+          pageId: page.id,
+          groupId,
+          targetImage: 'screenshot',
+          x: cl01(el.docRect.left / vpW),
+          y: cl01(el.docRect.top / vpH),
+          width: cl01(el.docRect.width / vpW),
+          height: cl01(el.docRect.height / vpH),
+          shape: 'rect',
+          description: t('pickDesc', { tag: el.tag, text }),
+          severity: 'minor',
+          category: CATEGORY_UNSET,
+          status: 'pending',
+          source: 'manual',
+          elementSource: 'picker',
+          element: el,
+          imgSet: 'walk',
+          createdAt: Date.now()
+        }
+        await db.issues.add(issue)
+        pushWalkHistory({ type: 'add', issue })
+        void touchPage(page.id)
+        setDevView('screenshot')
+        setEditingIssue(issue)
+        setMsg(
+          drift === 'drift'
+            ? { ok: false, text: t('pickDrift', { px: Math.round(Math.abs((ds?.height ?? 0) - vpH)) }) }
+            : drift === 'wide'
+              ? { ok: false, text: t('pickDriftWide') }
+              : { ok: true, text: t('pickSaved', { tag: el.tag, text }) }
+        )
+      } else if (out.status === 'navigated') {
+        setMsg({ ok: false, text: t('pickNavAborted') })
+      } else {
+        setMsg({ ok: true, text: t('pickCancelled') })
+      }
+    } catch (e) {
+      setMsg({ ok: false, text: e instanceof Error ? e.message : String(e) })
+    } finally {
+      setPicking(false)
+    }
+  }
+
   // AI 识别后台任务：切页后返回时恢复进行中状态（完成/失败结果通知统一由工作台顶部通知条展示，卡片下不再重复提示）
   const aiTasks = useAiTasksStore((s) => s.tasks)
   const aiTaskRunning = aiTasks.some((t) => t.pageId === page.id && t.status === 'running')
-  const busy = running || embedSending || aiTaskRunning
+  // 采集窗口跟踪（发起走查 → 结果回传，AI 任务注册前的盲区）：超过 5 分钟视为异常残留自动失效
+  const captures = useAiTasksStore((s) => s.captures)
+  const capturingHere = captures.some((c) => c.pageId === page.id && Date.now() - c.startedAt < 5 * 60_000)
+  const busy = running || embedSending || aiTaskRunning || capturingHere
 
   // 点击「开始走查」/「重新采集」后：页面加载完成即按待采集模式发起（空态不做实时预览，也不自动走查）
   useEffect(() => {
@@ -1973,33 +2204,56 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
 
   return (
     <div className="auto-walk">
-      {/* 隐藏挂载采集画板：始终挂载，供「开始走查」后台采集与结果页「重新采集开发截图」使用，不做实时预览 */}
+      {/* 采集画板：始终挂载，供「开始走查」后台采集与结果页「重新采集开发截图」使用。
+          默认隐匿（opacity 0 / 不响应事件，几何与旧版完全一致，采集链路零改动）；
+          开发侧切到「网页视图」时同一 webview 实例改为 fixed overlay 铺在开发画布槽位上
+          （webview DOM 节点不可 reparent，reparent 会触发重载，故只改容器定位/可见性）；
+          采集进行中强制回隐匿几何，保证截图视口与旧版逐像素一致 */}
       <div
-        aria-hidden
-        style={{
-          position: 'fixed',
-          left: 0,
-          top: 0,
-          // 容器尺寸 = 缩放后的视觉尺寸（webview 布局占位仍为 stageVp，经 transform 收敛在窗口可视区内）
-          width: stageVp.width * stageScale,
-          height: stageVp.height * stageScale,
-          opacity: 0,
-          pointerEvents: 'none',
-          zIndex: -1,
-          overflow: 'hidden'
-        }}
+        aria-hidden={!webViewActive}
+        style={
+          webViewActive && webSlotRect
+            ? {
+                position: 'fixed',
+                left: webSlotRect.left,
+                top: webSlotRect.top,
+                width: webSlotRect.width,
+                height: webSlotRect.height,
+                opacity: 1,
+                pointerEvents: 'auto',
+                zIndex: 500,
+                overflow: 'hidden',
+                background: 'var(--card-bg)'
+              }
+            : {
+                position: 'fixed',
+                left: 0,
+                top: 0,
+                // 容器尺寸 = 缩放后的视觉尺寸（webview 布局占位仍为 stageVp，经 transform 收敛在窗口可视区内）
+                width: stageVp.width * stageScale,
+                height: stageVp.height * stageScale,
+                opacity: 0,
+                pointerEvents: 'none',
+                zIndex: -1,
+                overflow: 'hidden'
+              }
+        }
       >
         <DevBrowser
           ref={devBrowserRef}
           url={loadedUrl}
-          viewport={stageVp}
-          displayScale={stageScale}
+          viewport={webViewVp}
+          displayScale={webViewActive ? webFitScale : stageScale}
+          interactive={webViewActive}
           hideBar
           hideScrollbar
           beforeLoad={() => injectWalkSessionRef.current()}
           onNavigated={handleNavigated}
           onFail={(m) => setMsg({ ok: false, text: m })}
-          onLoadingChange={(loading) => setPageLoaded(!loading)}
+          onLoadingChange={(loading) => {
+            pageLoadedRef.current = !loading
+            setPageLoaded(!loading)
+          }}
         />
       </div>
       {controlsOpen && (
@@ -2239,7 +2493,7 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
             </div>
             <div className="aw-result-panel card">
               <div className="panel-title">
-                <span className="aw-title-text">{t('shotPanelTitle')}</span>
+                <span className="aw-title-text">{devView === 'webview' ? t('webPanelTitle') : t('shotPanelTitle')}</span>
                 {/* 悬停标题时原位替代标题文字的来源操作按钮（绝对定位覆盖标题起点，见 .aw-panel-act）；
                     识别中（running）也允许重采（打断提示见 runShotCaptureNow），仅内嵌浏览器采集中禁用 */}
                 <button
@@ -2252,11 +2506,38 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
                   {t('recaptureShot')}
                 </button>
                 <span className="aw-panel-right">
-                  <span className="count count-accent panel-count">{t('annCount', { n: walkShotIssues.length })}</span>
-                  {renderPanelTools()}
+                  {devView === 'screenshot' && (
+                    <span className="count count-accent panel-count">{t('annCount', { n: walkShotIssues.length })}</span>
+                  )}
+                  {/* 开发侧视图切换 icon（截图 ⇄ 网页）：图标指向可切换的目标视图，
+                      置于画板工具（抓手）左侧；同一 webview 实例 overlay 到画布区 */}
+                  <button
+                    type="button"
+                    className="aw-tool-btn"
+                    title={devView === 'webview' ? t('viewScreenshot') : t('viewWeb')}
+                    onClick={() => setDevView(devView === 'webview' ? 'screenshot' : 'webview')}
+                  >
+                    <ViewToggleIcon target={devView === 'webview' ? 'shot' : 'web'} />
+                  </button>
+                  {/* 网页视图元素拾取：与画板工具同款 icon（点击开始 hover 拾取，再点取消） */}
+                  {devView === 'webview' && webViewActive && (
+                    <button
+                      type="button"
+                      className={`aw-tool-btn${picking ? ' active' : ''}`}
+                      title={picking ? t('webPickCancel') : t('webPickBtn')}
+                      onClick={picking ? () => devBrowserRef.current?.cancelPick() : () => void handlePick()}
+                    >
+                      <PickElementIcon />
+                    </button>
+                  )}
+                  {devView === 'screenshot' && renderPanelTools()}
                 </span>
               </div>
-              <div className="aw-result-canvas">
+              <div className="aw-result-canvas" ref={shotCanvasBoxRef}>
+                {/* 网页视图因采集临时切回后台时给出占位提示（overlay 恢复后自动隐藏） */}
+                {devView === 'webview' && !webViewActive && (
+                  <div className="aw-web-hint" role="status">{t('webSlotHint')}</div>
+                )}
                 <div
                   className={`aw-zoom-scroll${walkTool === 'browse' ? ' hand-pan' : ''}${spaceHeld ? ' space-pan' : ''}`}
                   ref={shotScrollRef}
@@ -2306,9 +2587,22 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
             </div>
           )}
           <EmptyIllustration />
-          <h3>{t('emptyTitle')}</h3>
+          {/* 标题与走查状态同步（与下方按钮文案一致）：准备/AI 识别/采集阶段显示进行中文案，
+              避免按钮已「正在走查中」而主区还写着「还没有开始走查」的矛盾 */}
+          <h3>
+            {running
+              ? t('preparing')
+              : aiTaskRunning
+                ? (aiTasks.find((task) => task.status === 'running' && task.pageId === page.id)?.message ??
+                  t('aiRecognizing'))
+                : capturingHere || embedSending
+                  ? t('walking')
+                  : t('emptyTitle')}
+          </h3>
           {/* Figma 画板尺寸读取失败（链接无法识别/无 PAT/网络超时）时提示手动上传；开始走查始终可用 */}
-          {figmaReadFailed ? (
+          {running || aiTaskRunning || capturingHere || embedSending ? (
+            <p>{t('emptyRunningDesc')}</p>
+          ) : figmaReadFailed ? (
             <p className="aw-empty-manual">{t('emptyManualHint')}</p>
           ) : (
             <p>
@@ -2332,8 +2626,8 @@ export default function AutoWalkPanel({ page, issues, onWalkDone, focusIssue, on
               t('preparing')
             ) : aiTaskRunning ? (
               aiTasks.find((task) => task.status === 'running' && task.pageId === page.id)?.message ?? t('aiRecognizing')
-            ) : embedSending ? (
-              t('capturing')
+            ) : capturingHere || embedSending ? (
+              t('walking')
             ) : (
               <>
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden>

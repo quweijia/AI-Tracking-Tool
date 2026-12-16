@@ -6,6 +6,8 @@ export interface SkillItemLite {
   url?: string
   /** Zip 包导入的指南文档内容 */
   guides?: string[]
+  /** 启用开关（SkillHub 设置页可停用；停用后 AI 走查技能选择列表不显示，undefined 视为启用） */
+  enabled?: boolean
 }
 
 /**

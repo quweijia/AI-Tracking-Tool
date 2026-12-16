@@ -233,7 +233,7 @@ enum ReportHTMLBuilder {
             "noReason": "未填写原因",
             "alertReasonRequired": "请填写无法修复的原因",
             "devReportHeading": "研发修改报告",
-            "devReportFooter": "由 UI 走查工具导出的研发修改报告"
+            "devReportFooter": "由「视序 - AI 走查工作台」导出的研发修改报告"
         ]
         return encodeJson(t)
     }
@@ -517,7 +517,7 @@ enum ReportHTMLBuilder {
 
           \(analysisHtml)
 
-          <footer>由 UI 走查工具生成</footer>
+          <footer>由「视序 - AI 走查工作台」生成</footer>
         </div>
 
         <div id="detail-mask" class="detail-mask" onclick="closeDetail()"></div>

@@ -20,9 +20,11 @@ const TEXT_LIMIT = 120
 
 const REPORT_TYPE_LABELS: Record<ReportRecord['type'], string> = {
   html: 'HTML 交互报告',
+  server: '报告服务器（zip 上传）',
   feishu: '飞书文档',
   tencent: '腾讯文档',
   kingsoft: '金山文档',
+  zentao: '禅道 Bug',
   dev: '研发修改报告'
 }
 
@@ -132,7 +134,10 @@ export async function buildAssistantContext(
   ctx.reportId = reportId || reportRows[0]?.id || ''
   // 当前 diff 问题（页面级会话才有；按创建时间最新在前，截断 ISSUES_LIMIT）
   if (page) {
-    const issueRows = (await db.issues.where('pageId').equals(page.id).sortBy('createdAt')).reverse()
+    // 区域框（定点分析范围）不是问题，不进入助手上下文
+    const issueRows = (await db.issues.where('pageId').equals(page.id).sortBy('createdAt'))
+      .reverse()
+      .filter((i) => i.shape !== 'region')
     ctx.issues = issueRows.slice(0, ISSUES_LIMIT).map((i) => ({
       id: i.id,
       category: CATEGORY_LABELS[i.category] ?? i.category,

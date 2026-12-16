@@ -36,5 +36,8 @@ export default {
   screenshotAlt: '开发截图',
   uploaded: '已上传',
   cancel: '取消',
-  startWalkthrough: '开始走查'
+  startWalkthrough: '开始走查',
+  uploadHint: '支持拖拽图片到此处，或点击后 ⌘V / Ctrl+V 粘贴剪贴板图片',
+  removeImage: '删除图片',
+  pasteFailed: '剪贴板图片保存失败，请重试'
 }

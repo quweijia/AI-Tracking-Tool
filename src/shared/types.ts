@@ -159,8 +159,8 @@ export interface StyleDiff {
   rect: { x: number; y: number; width: number; height: number }
 }
 
-/** 问题来源：结构化比对 / 图片视觉比对（AI）/ 手动标注 / 设计规范 Token 校验 / 元素清单一致性 / 无障碍检查 */
-export type IssueSource = 'structured' | 'visual' | 'manual' | 'spec' | 'element' | 'a11y'
+/** 问题来源：结构化比对 / 图片视觉比对（AI）/ 手动标注 / 设计规范 Token 校验 / 元素清单一致性 / 无障碍检查 / 定点分析（按手动框选区域做 AI 比对） */
+export type IssueSource = 'structured' | 'visual' | 'manual' | 'spec' | 'element' | 'a11y' | 'targeted'
 
 /** 自动走查自定义检查项（面板「自定义检查项」弹窗，持久化在 walkCheckOptions 键） */
 export interface WalkCheckOptions {
@@ -346,9 +346,12 @@ export function isReportableIssue(
     aiConfirmed?: unknown
     level?: unknown
     optionalChecked?: unknown
+    shape?: unknown
   },
   includeOptional: boolean
 ): boolean {
+  // 定点分析的区域标注（shape=region）只是框选范围，不是缺陷：任何情况下都不进报告
+  if (i.shape === 'region') return false
   if (i.isAISuggested && !i.aiConfirmed) return false
   if (i.level === 'optional' && (!includeOptional || i.optionalChecked !== true)) return false
   return true
@@ -379,8 +382,8 @@ export type NodeKind = 'container' | 'control' | 'text'
 /** 误差层级：模块级（容器整体）/ 元素级（控件与文本） */
 export type ErrorLevel = 'module' | 'element'
 
-/** 误差维度：位置（中心点偏移）/ 尺寸（宽高偏差） */
-export type ErrorDim = 'position' | 'size'
+/** 误差维度：位置（中心点偏移）/ 尺寸（宽高偏差）/ 样式（结构化样式差异，来自 diff 轨） */
+export type ErrorDim = 'position' | 'size' | 'style'
 
 /** 分层容差配置（持久化在 walkthrough-config.json 的 walkLayeredTolerance 键） */
 export interface LayeredToleranceConfig {
@@ -402,6 +405,8 @@ export interface LayeredToleranceConfig {
   weightPosition: number
   /** 尺寸维扣分权重（0~1），默认 0.5 */
   weightSize: number
+  /** 样式维扣分权重（0~1，颜色/字号/间距/圆角等结构化样式差异），默认 0.5；0 时不计入还原度 */
+  weightStyle: number
 }
 
 export const DEFAULT_LAYERED_TOLERANCE: LayeredToleranceConfig = {
@@ -413,7 +418,8 @@ export const DEFAULT_LAYERED_TOLERANCE: LayeredToleranceConfig = {
   weightModule: 0.4,
   weightElement: 0.6,
   weightPosition: 0.5,
-  weightSize: 0.5
+  weightSize: 0.5,
+  weightStyle: 0.5
 }
 
 /** 配置持久化键名（walkthrough-config.json） */
@@ -453,7 +459,8 @@ export function normalizeLayeredTolerance(
     weightModule: clampNum(merged.weightModule, DEFAULT_LAYERED_TOLERANCE.weightModule, 0, 1),
     weightElement: clampNum(merged.weightElement, DEFAULT_LAYERED_TOLERANCE.weightElement, 0, 1),
     weightPosition: clampNum(merged.weightPosition, DEFAULT_LAYERED_TOLERANCE.weightPosition, 0, 1),
-    weightSize: clampNum(merged.weightSize, DEFAULT_LAYERED_TOLERANCE.weightSize, 0, 1)
+    weightSize: clampNum(merged.weightSize, DEFAULT_LAYERED_TOLERANCE.weightSize, 0, 1),
+    weightStyle: clampNum(merged.weightStyle, DEFAULT_LAYERED_TOLERANCE.weightStyle, 0, 1)
   }
 }
 
@@ -490,7 +497,7 @@ export interface LayeredErrorItem {
   level: ErrorLevel
   /** 误差维度 */
   dim: ErrorDim
-  /** 绝对偏差 px（dx/dy 为中心点偏移分量，dw/dh 为宽高偏差，均取绝对值） */
+  /** 绝对偏差 px（dx/dy 为中心点偏移分量，dw/dh 为宽高偏差，均取绝对值）；样式维（dim='style'）恒为 0，数值见 description */
   deviation: { dx: number; dy: number; dw: number; dh: number }
   /** 归一化偏差量：位置 = hypot(dx,dy)；尺寸 = max(dw,dh) */
   delta: number
@@ -527,6 +534,8 @@ export interface LayeredRunSummary {
   moduleAbsorbed: number
   /** 元素级 reported 条目数 */
   elementReported: number
+  /** 样式维 reported 条目数（来自结构化 diff，颜色/字号/间距/圆角等） */
+  styleReported: number
   items: LayeredErrorItem[]
 }
 

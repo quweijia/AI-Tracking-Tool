@@ -1,8 +1,8 @@
 {
   "name": "ui-walkthrough",
-  "productName": "AI 走查工具",
-  "version": "2.0.0",
-  "description": "UI 设计走查工具：设计稿与开发截图对比、标注、复验与报告导出",
+  "productName": "视序 - AI 走查工作台",
+  "version": "3.0.0",
+  "description": "视序 - AI 走查工作台：设计稿与开发截图对比、标注、复验与报告导出",
   "author": "quweijia",
   "main": "./out/main/index.js",
   "scripts": {
@@ -16,7 +16,8 @@
     "build:all": "npm run typecheck && npm run build && electron-builder --mac --win --publish never",
     "typecheck:node": "tsc --noEmit -p tsconfig.node.json --composite false",
     "typecheck:web": "tsc --noEmit -p tsconfig.web.json --composite false",
-    "typecheck": "npm run typecheck:node && npm run typecheck:web"
+    "typecheck": "npm run typecheck:node && npm run typecheck:web",
+    "postinstall": "bash scripts/patch-electron-dev-name.sh"
   },
   "dependencies": {
     "dexie": "^4.0.8",

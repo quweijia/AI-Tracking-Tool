@@ -483,6 +483,22 @@ function registerFeishuHandlers(): void {
     }
   })
 
+  // 删除飞书云文档：导出历史删除飞书记录时同步调用。从记录链接提取 document_id，
+  // 调 drive/v1/files/{token}?type=docx 把文档移入飞书回收站（飞书侧可在回收站还原）
+  ipcMain.handle('feishu:deleteDoc', async (_e, url: string): Promise<{ ok: boolean; message: string }> => {
+    try {
+      const docId = String(url ?? '').match(/\/docx\/([A-Za-z0-9]+)/)?.[1]
+      if (!docId) {
+        return { ok: false, message: '链接中未包含飞书文档 ID，无法删除文档' }
+      }
+      const token = await getTenantToken()
+      await feishuRetry(() => feishuJson(token, `${FEISHU_BASE}/drive/v1/files/${docId}?type=docx`, undefined, 'DELETE'))
+      return { ok: true, message: '飞书文档已移入回收站' }
+    } catch (err) {
+      return { ok: false, message: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
   // 一键创建走查报告飞书文档：概况 + 统计表 + 截图 + 明细表 + 建议表 + HTML 报告附件，成功后自动打开
   ipcMain.handle(
     'feishu:createReport',
