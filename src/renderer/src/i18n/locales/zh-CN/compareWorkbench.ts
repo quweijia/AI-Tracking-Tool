@@ -40,8 +40,6 @@ export default {
   aiTasksInterrupted: '{{n}} 个已中断',
   aiTasksSummary: '{{parts}}，结果见问题清单',
   enumSep: '、',
-  aiNoWalkImages: '尚未采集自动走查双图：请先切到自动走查完成一次走查采集',
-  aiWalkImagesReadFailed: '自动走查双图读取失败，请重新走查后再试',
   aiOverwriteConfirm: '将覆盖当前 {{n}} 条未审核的 AI 候选，重新识别吗？',
   aiDoneWithCount: 'AI 识别完成：{{n}} 条候选，请在问题清单中逐条审核',
   aiDoneNoDiff: 'AI 识别完成：未发现明显差异',
@@ -58,6 +56,9 @@ export default {
   /** 新增对比组弹窗 */
   groupCreateTitle: '新增对比组',
   groupCreateDesc: '一组 = 1 张设计稿（UI 稿）+ 1 张开发截图（页面快照）；组间标注与 AI 走查结果互相隔离。',
+  groupCreateUnifiedDesc: '选择来源：上传双图直接标注对比，或输入 Figma 与开发页面链接，创建后自动采集双图。组间标注与走查结果互相隔离。',
+  srcUpload: '上传图片',
+  srcUrl: '输入 URL',
   groupNameLabel: '组名',
   groupNamePlaceholder: '例如：登录页、首页弹窗、个人中心',
   groupPlatformLabel: '端类型',
@@ -76,7 +77,6 @@ export default {
   ctxMenuDelete: '删除本组',
   /** auto 组右键菜单「编辑链接」+ 自动走查域新增/编辑组弹窗（录链接不传图） */
   ctxMenuEditLinks: '编辑链接',
-  autoCreateTitle: '新增对比组（自动走查）',
   autoCreateDesc: '输入 Figma 画板链接与开发页面链接，创建一组自动走查；组间走查结果与链接互相隔离。',
   autoFigmaLabel: 'Figma 链接',
   autoFigmaPlaceholder: '粘贴 Figma 画板链接（https://www.figma.com/...）',
@@ -93,6 +93,22 @@ export default {
   groupCreating: '创建中...',
   groupCreateBtn: '创建对比组',
   groupCreatedToast: '对比组「{{name}}」已创建',
+  /** 新增对比组弹窗：URL 建组后弹窗内自动采集双图 */
+  capStageDesc: '正在采集设计稿与开发页截图，完成后自动进入对比组；任一失败可重试或跳过。',
+  capDesignItem: '设计稿截图',
+  capShotItem: '开发页截图',
+  capStPending: '等待中',
+  capStRunning: '采集中',
+  capStDone: '已完成',
+  capStFailed: '失败',
+  capStSkipped: '已跳过',
+  capRetry: '重试',
+  capSkip: '跳过',
+  capSkipAll: '跳过并创建',
+  capNeedPat: '未配置 Figma PAT，请在「设置 → MCP 管理」中配置后重试',
+  capDesignFail: '设计稿采集失败',
+  capSkippedToast: '对比组已创建，图片可稍后在画布中重新采集',
+  devUrlInvalid: '开发页链接无效，请检查后重试',
   /** 页面已被删除时的工作台空态 */
   pageGone: '页面不存在或已删除',
   /** 组全部删除后的组栏空态 */
@@ -117,16 +133,9 @@ export default {
   divider: '分割线',
   showDividerLabel: '显示分界线',
   zoom: '缩放',
-  collapseAutoSettings: '收起自动走查设置',
-  expandAutoSettings: '展开自动走查设置',
-  collapseSettings: '收起设置',
-  expandSettings: '展开设置',
-  workModeSwitchTitle: '切换手动标注与自动走查模式',
-  // 页面内全屏标注按钮（Segmented 右侧图标按钮，仅切换页内布局，非系统全屏）
+  // 页面内全屏标注按钮（工具行右对齐图标按钮，仅切换页内布局，非系统全屏）
   fsAnnotate: '页面内全屏标注',
   fsAnnotateExit: '退出全屏标注',
-  modeManual: '手动标注',
-  modeAuto: '自动走查',
   /** 对比面板 */
   onionPanelTitle: '叠加对比：开发截图 50% 透明叠在设计稿上',
   sliderPanelTitle: '滑块对比：拖动分割线查看左右两侧',

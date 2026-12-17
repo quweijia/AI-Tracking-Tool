@@ -40,8 +40,6 @@ export default {
   aiTasksInterrupted: '{{n}} interrupted',
   aiTasksSummary: '{{parts}}. See the issue list for results',
   enumSep: ', ',
-  aiNoWalkImages: 'Auto walkthrough images not captured yet: switch to auto walkthrough and run a capture first',
-  aiWalkImagesReadFailed: 'Failed to read the auto walkthrough images. Please run the walkthrough again',
   aiOverwriteConfirm: 'This will overwrite {{n}} unreviewed AI candidates. Re-run recognition?',
   aiDoneWithCount: 'AI recognition complete: {{n}} candidates. Review them one by one in the issue list',
   aiDoneNoDiff: 'AI recognition complete: no obvious differences found',
@@ -59,6 +57,10 @@ export default {
   groupCreateTitle: 'New Comparison Group',
   groupCreateDesc:
     'One group = 1 design screenshot (UI) + 1 dev screenshot (page snapshot). Annotations and AI results are isolated between groups.',
+  groupCreateUnifiedDesc:
+    'Choose a source: upload both screenshots for manual comparison, or enter Figma + dev page URLs and both screenshots are captured automatically. Annotations and results are isolated between groups.',
+  srcUpload: 'Upload images',
+  srcUrl: 'Enter URLs',
   groupNameLabel: 'Group name',
   groupNamePlaceholder: 'e.g. Login, Home Dialog, Profile',
   groupPlatformLabel: 'Platform',
@@ -77,7 +79,6 @@ export default {
   ctxMenuDelete: 'Delete group',
   /** auto group context menu "Edit links" + auto-domain add/edit group modals (links, no images) */
   ctxMenuEditLinks: 'Edit links',
-  autoCreateTitle: 'Add Comparison Group (Auto Walk)',
   autoCreateDesc: 'Enter a Figma frame link and a dev page URL to create an auto-walk group; links and results are isolated between groups.',
   autoFigmaLabel: 'Figma link',
   autoFigmaPlaceholder: 'Paste a Figma frame link (https://www.figma.com/...)',
@@ -94,6 +95,22 @@ export default {
   groupCreating: 'Creating...',
   groupCreateBtn: 'Create Group',
   groupCreatedToast: 'Group "{{name}}" created',
+  /** Group create modal: auto capture both screenshots after URL-based creation */
+  capStageDesc: 'Capturing the design and dev page screenshots. The group opens automatically when done; retry or skip any failure.',
+  capDesignItem: 'Design screenshot',
+  capShotItem: 'Dev page screenshot',
+  capStPending: 'Waiting',
+  capStRunning: 'Capturing',
+  capStDone: 'Done',
+  capStFailed: 'Failed',
+  capStSkipped: 'Skipped',
+  capRetry: 'Retry',
+  capSkip: 'Skip',
+  capSkipAll: 'Skip & create',
+  capNeedPat: 'No Figma PAT configured. Set it in "Settings → MCP" and retry.',
+  capDesignFail: 'Design capture failed',
+  capSkippedToast: 'Group created. Screenshots can be re-captured later on the canvas.',
+  devUrlInvalid: 'Invalid dev page URL. Please check and try again.',
   /** Workbench empty state when the page is gone */
   pageGone: 'Page not found or deleted',
   /** Group bar empty state when all groups are deleted */
@@ -118,16 +135,9 @@ export default {
   divider: 'Divider',
   showDividerLabel: 'Show divider',
   zoom: 'Zoom',
-  collapseAutoSettings: 'Collapse auto walkthrough settings',
-  expandAutoSettings: 'Expand auto walkthrough settings',
-  collapseSettings: 'Collapse settings',
-  expandSettings: 'Expand settings',
-  workModeSwitchTitle: 'Switch between manual annotation and auto walkthrough',
-  // In-page fullscreen annotate button (icon button right of the Segmented, layout-only, not OS fullscreen)
+  // In-page fullscreen annotate button (icon button right-aligned in the toolbar row, layout-only, not OS fullscreen)
   fsAnnotate: 'Fullscreen annotate (in-page)',
   fsAnnotateExit: 'Exit fullscreen annotate',
-  modeManual: 'Manual annotation',
-  modeAuto: 'Auto walkthrough',
   /** Compare panels */
   onionPanelTitle: 'Onion compare: dev screenshot overlaid on the design at 50% opacity',
   sliderPanelTitle: 'Slider compare: drag the divider to compare both sides',

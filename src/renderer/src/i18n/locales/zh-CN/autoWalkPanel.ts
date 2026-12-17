@@ -1,4 +1,4 @@
-/** AutoWalkPanel 文案 */
+/** GroupWalkEngine（走查引擎）文案 */
 export default {
   // 结果面板工具条
   tool_browse: '浏览：抓手平移查看，点击标注查看详情',
@@ -123,6 +123,9 @@ export default {
   recapturing: '正在重新采集开发截图...',
   recaptureDone: '开发截图已重新采集',
   shotRecapturedRunning: '已重新采集新开发截图：本次走查仍基于原截图，走查结束后请重新走查以生效',
+  // 截图画板悬停菜单（走查引擎操作，宿主 CompareWorkbench 调用）
+  walkPickElement: '拾取元素',
+  walkStructuredCompare: '结构化比对',
   // 手动上传设计稿兜底模式（Figma 网络受限/未配置时）
   emptyManualHint: 'Figma 链接无法识别、未配置 Figma 或网络受限？可手动上传设计稿（支持图片或 Heron Handoff 导出包），将按上传稿尺寸采集开发截图进行比对',
   readingManual: '正在按手动设计稿尺寸采集开发截图...',
@@ -136,9 +139,11 @@ export default {
   heronErrNotHeron: '该压缩包不是 Heron Handoff 标注导出包（未找到画板数据）',
   heronErrNoFrame: '标注包内没有可选中的画板',
   heronErrPngMissing: '画板底图缺失，请检查标注导出包是否完整',
+  heronImportBtn: '导入 Heron 标注包',
   // 内嵌画板
   capturing: '采集中...',
   // 走查流程提示
+  errNoDesignImage: '缺少比对设计稿：请先采集或上传组内设计图',
   errNoDevUrl: '尚未配置开发页面 URL，请先在页面设置中补充',
   errNoFigmaUrl: '尚未配置 Figma 设计稿连接，请先在页面设置中补充（选中 Frame → 右键 Copy link）',
   rewalkConfirm: '重新走查将重新采集页面并拉取 Figma 设计稿，替换当前走查双图（含已手动上传的走查设计稿，不影响手动标注页的双图），并清空上一轮的全部走查标注问题后重新生成。继续吗？',

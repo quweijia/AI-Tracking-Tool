@@ -8440,7 +8440,7 @@ button.switch:disabled {
   pointer-events: auto;
 }
 /* 手动设计稿采集视口宽覆盖：常驻可见的小输入框（标签+数字输入，不放进 hover 才显现的 .aw-panel-acts），
-   Enter/失焦提交（见 AutoWalkPanel commitWalkVpWidth）；placeholder 显示回退值（上传图像素宽） */
+   Enter/失焦提交（见 GroupWalkEngine commitWalkVpWidth）；placeholder 显示回退值（上传图像素宽） */
 .aw-vp-width {
   display: inline-flex;
   align-items: center;
@@ -11057,21 +11057,6 @@ button.switch:disabled {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-/* 任务来源模式小标签：手动标注 / 自动走查（同页面两种任务同名时用于区分） */
-.bg-task-picker-mode {
-  flex: none;
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-size: 10px;
-  line-height: 16px;
-  color: var(--text-2);
-  background: var(--bg);
-}
-
-.bg-task-picker-mode.auto {
-  color: var(--primary);
 }
 
 .bg-task-picker-state {
@@ -15857,6 +15842,205 @@ body.bg-pill-visible .toast-viewport {
 .field-row .input {
   flex: 1;
   min-width: 0;
+}
+
+/* 新建走查页：对比组草稿卡片（组头 Segmented 切换 上传图片 / 输入 URL，首组名随页面名） */
+.group-draft {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 16px 16px;
+}
+
+.group-draft-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.group-draft-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-13);
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+/* 组名内联编辑：静默态与纯文本一致，悬停/聚焦露出底色（--fill 双主题自适应） */
+input.group-draft-name {
+  padding: 2px 6px;
+  margin: -2px -6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  outline: none;
+  font-family: inherit;
+  cursor: text;
+}
+
+input.group-draft-name::placeholder {
+  color: var(--text-3);
+  font-weight: 600;
+}
+
+input.group-draft-name:hover,
+input.group-draft-name:focus {
+  background: var(--fill);
+}
+
+input.group-draft-name:focus {
+  box-shadow: inset 0 0 0 1px var(--border-strong, var(--border));
+}
+
+.group-draft-del {
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.group-draft-del:hover {
+  color: var(--danger);
+  background: var(--fill);
+}
+
+/* 组卡内不继承 wizard-body 的负 margin 收紧：标签 / 输入 / 上传区自行控制间距 */
+.group-draft .field-label {
+  margin: 12px 0 6px;
+}
+
+.group-draft .upload-row {
+  margin-top: 0;
+}
+
+.group-draft .upload-row .field-label {
+  margin: 0 0 8px;
+}
+
+.group-draft .input {
+  margin-bottom: 0;
+}
+
+/* ===== 新增对比组弹窗：来源 Segmented（上传图片 / 输入 URL） ===== */
+.group-src-seg {
+  display: flex;
+  width: 100%;
+  margin-bottom: 14px;
+}
+
+.group-src-seg .segment-item {
+  flex: 1;
+}
+
+/* ===== 新增对比组弹窗：URL 建组后的弹窗内自动采集（双图条目 + 迷你预览） ===== */
+.gc-capture {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.gc-cap-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.gc-cap-label {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-13);
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gc-cap-thumb {
+  width: 96px;
+  height: 54px;
+  flex-shrink: 0;
+  object-fit: cover;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--fill-soft);
+}
+
+span.gc-cap-thumb-empty {
+  display: inline-block;
+}
+
+.gc-cap-state {
+  flex-shrink: 0;
+  font-size: var(--fs-12);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.gc-cap-state.st-done {
+  color: var(--success-text);
+}
+
+.gc-cap-state.st-failed {
+  color: var(--danger);
+}
+
+.gc-cap-act {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* 开发页采集迷你预览容器：裁切滚动内容，固定展示高度 */
+.gc-preview {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--fill-soft);
+}
+
+/* ===== DevShotCapturer：开发页截图采集器（内嵌迷你预览 + 过程提示条） ===== */
+.dsc-root {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dsc-stage {
+  height: 220px;
+  overflow: hidden;
+  background: var(--fill-soft);
+}
+
+.dsc-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: var(--fs-12);
+  color: var(--text-2);
+}
+
+.dsc-msg {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dsc-countdown {
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
 }
 
 /* 导出报告 / 禅道推送范围选择行（仅多组时显示） */

@@ -1,4 +1,4 @@
-/** AutoWalkPanel strings */
+/** GroupWalkEngine (walk engine) strings */
 export default {
   // Result panel tools
   tool_browse: 'Browse: pan with the hand tool, click an annotation for details',
@@ -123,6 +123,9 @@ export default {
   recapturing: 'Recapturing the dev screenshot...',
   recaptureDone: 'Dev screenshot recaptured',
   shotRecapturedRunning: 'New dev screenshot recaptured: this walkthrough still uses the original screenshot; re-run the walkthrough after it finishes to apply',
+  // Screenshot panel hover menu (walkthrough engine actions, invoked by CompareWorkbench host)
+  walkPickElement: 'Pick element',
+  walkStructuredCompare: 'Structured compare',
   // Manual design fallback mode (Figma network blocked / unconfigured)
   emptyManualHint: 'Figma link unrecognized, unconfigured, or network restricted? Upload a design manually (image or Heron Handoff export) — the dev screenshot will be captured at the uploaded size for comparison',
   readingManual: 'Capturing the dev screenshot at the uploaded design size...',
@@ -136,9 +139,11 @@ export default {
   heronErrNotHeron: 'This archive is not a Heron Handoff export (no frame data found)',
   heronErrNoFrame: 'No selectable frames found in the annotation package',
   heronErrPngMissing: 'Frame image is missing. Check whether the export package is complete',
+  heronImportBtn: 'Import Heron package',
   // Embedded stage
   capturing: 'Capturing...',
   // Walkthrough flow messages
+  errNoDesignImage: 'Missing design image: capture or upload the group design first',
   errNoDevUrl: 'Dev page URL not configured. Add it in the page settings first',
   errNoFigmaUrl: 'Figma frame link not configured. Add it in the page settings first (select Frame → right-click Copy link)',
   rewalkConfirm: 'Re-running will capture the page again, re-fetch the Figma design, and replace both auto-walkthrough images (including any manually uploaded walkthrough design; manual-annotation images are not affected), then clear all walkthrough annotations from the previous round and regenerate them. Continue?',
