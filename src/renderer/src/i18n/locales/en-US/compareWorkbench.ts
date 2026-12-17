@@ -58,20 +58,31 @@ export default {
   groupCreateDesc:
     'One group = 1 design screenshot (UI) + 1 dev screenshot (page snapshot). Annotations and AI results are isolated between groups.',
   groupCreateUnifiedDesc:
-    'Choose a source: upload both screenshots for manual comparison, or enter Figma + dev page URLs and both screenshots are captured automatically. Annotations and results are isolated between groups.',
-  srcUpload: 'Upload images',
-  srcUrl: 'Enter URLs',
+    'Each group = 1 design image + 1 dev screenshot: upload images, or click "Capture" and paste a link to capture instantly. Annotations and results are isolated between groups.',
   groupNameLabel: 'Group name',
   groupNamePlaceholder: 'e.g. Login, Home Dialog, Profile',
   groupPlatformLabel: 'Platform',
-  groupDesignLabel: 'Design (UI)',
-  groupShotLabel: 'Dev screenshot (page snapshot)',
+  groupDesignLabel: '① Design (PNG exported from Figma)',
+  groupShotLabel: '② Dev screenshot (long screenshots supported)',
   groupChooseImage: 'Choose image',
-  groupChangeImage: 'Replace image',
+  /** Group create/edit modals: capture buttons on image cells and the link input modal */
+  gcCapFigma: 'Capture from Figma',
+  gcCapDev: 'Capture from dev URL',
+  gcCapturing: 'Capturing…',
+  /** Dev capture prerequisite: a design shot is required first (viewport alignment / long-shot baseline) */
+  capNeedDesignFirst: 'Capture or upload the design first, then capture the dev page',
+  linkFigmaTitle: 'Enter the Figma frame URL',
+  linkFigmaDesc: 'The frame will be captured and filled into the design slot',
+  linkFigmaPlaceholder: 'Paste a Figma frame link',
+  linkDevTitle: 'Enter the dev page URL',
+  linkDevDesc: 'The page will be captured with the same pipeline as auto walkthrough',
+  linkDevPlaceholder: 'Paste the dev page URL',
+  linkConfirm: 'Capture',
   /** Group create modal: image cells accept drag & drop and paste */
-  groupUploadHint: 'Drag an image here, or click and paste with ⌘/Ctrl+V',
+  groupUploadHint: 'Drag an image here, or click then press ⌘V / Ctrl+V to paste from clipboard',
   groupPasteFailed: 'Failed to save image. Only PNG / JPG / WebP are supported',
-  /** Remove button at top-right of an uploaded image cell */
+  /** Uploaded badge and remove button at top-right of an uploaded image cell */
+  groupUploaded: 'Uploaded',
   groupRemoveImage: 'Remove image',
   /** Group tab context menu */
   ctxMenuRename: 'Rename',
@@ -95,21 +106,10 @@ export default {
   groupCreating: 'Creating...',
   groupCreateBtn: 'Create Group',
   groupCreatedToast: 'Group "{{name}}" created',
-  /** Group create modal: auto capture both screenshots after URL-based creation */
-  capStageDesc: 'Capturing the design and dev page screenshots. The group opens automatically when done; retry or skip any failure.',
-  capDesignItem: 'Design screenshot',
-  capShotItem: 'Dev page screenshot',
-  capStPending: 'Waiting',
-  capStRunning: 'Capturing',
-  capStDone: 'Done',
-  capStFailed: 'Failed',
-  capStSkipped: 'Skipped',
+  /** Capture failure messages and retry */
   capRetry: 'Retry',
-  capSkip: 'Skip',
-  capSkipAll: 'Skip & create',
   capNeedPat: 'No Figma PAT configured. Set it in "Settings → MCP" and retry.',
   capDesignFail: 'Design capture failed',
-  capSkippedToast: 'Group created. Screenshots can be re-captured later on the canvas.',
   devUrlInvalid: 'Invalid dev page URL. Please check and try again.',
   /** Workbench empty state when the page is gone */
   pageGone: 'Page not found or deleted',
@@ -135,6 +135,9 @@ export default {
   divider: 'Divider',
   showDividerLabel: 'Show divider',
   zoom: 'Zoom',
+  // Zoom stepper (− / percentage / ＋, step 10%)
+  zoomIn: 'Zoom in',
+  zoomOut: 'Zoom out',
   // In-page fullscreen annotate button (icon button right-aligned in the toolbar row, layout-only, not OS fullscreen)
   fsAnnotate: 'Fullscreen annotate (in-page)',
   fsAnnotateExit: 'Exit fullscreen annotate',

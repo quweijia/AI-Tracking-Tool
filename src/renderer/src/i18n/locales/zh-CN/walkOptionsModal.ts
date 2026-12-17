@@ -2,9 +2,10 @@
 export default {
   cancel: '取消',
   save: '保存',
+  startWalk: '开始 AI 走查',
   // 自定义检查项弹窗
   checkTitle: '自定义检查项',
-  checkDesc: '配置自动走查与 AI 视觉比对的检查范围与输出方式，保存后对本项目后续走查生效。',
+  checkDesc: '配置自动走查与 AI 视觉比对的检查范围与输出方式，点击「开始 AI 走查」立即按此配置执行。',
   secDimensions: '检查维度',
   secDepth: '检查深度',
   secAnalysis: 'AI 分析设置',

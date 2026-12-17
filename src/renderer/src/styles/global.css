@@ -2615,12 +2615,13 @@ a.btn-secondary {
   max-width: 40vw;
 }
 
-/* 自动走查消息通知槽：工具行内「展开设置」按钮左侧（正在采集/采集完成等通知经 Portal 渲染于此，原为设置卡片内独立一行消息条） */
+/* 自动走查消息通知槽：工作台头部行最左侧（正在采集/采集完成等通知经 Portal 渲染于此，原为工具行中段） */
 .walk-msg-slot {
   display: flex;
   align-items: center;
   min-width: 0;
   max-width: 40vw;
+  flex-shrink: 1;
 }
 
 /* 槽内通知整体可收缩，为右侧按钮区让位 */
@@ -4489,6 +4490,50 @@ a.btn-secondary {
 /* 缩放固定靠右紧邻 Segmented，避免左侧控件数量变化时左右跳动 */
 .workbench-tools .zoom-label {
   margin-left: auto;
+}
+
+/* 缩放步进器：− / 百分比 / ＋（替代滑块，步进 10%，范围 25%–300%） */
+.zoom-stepper {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--card-bg);
+  overflow: hidden;
+}
+
+.zoom-step-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.zoom-step-btn:hover:not(:disabled) {
+  background: var(--fill);
+  color: var(--primary);
+}
+
+.zoom-step-btn:disabled {
+  color: var(--text-4);
+  cursor: not-allowed;
+}
+
+.zoom-step-val {
+  min-width: 42px;
+  text-align: center;
+  font-size: var(--fs-12);
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
 }
 
 /* ===== 多形状标注 ===== */
@@ -8717,22 +8762,23 @@ button.switch:disabled {
 .walk-opt-chips {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 10px;
 }
 .walk-opt-chip {
-  border: 1px solid var(--border);
-  background: var(--card-bg);
+  border: 1px solid transparent;
+  background: var(--fill);
   color: var(--text-2);
   cursor: pointer;
+  padding: 5px 14px;
 }
 .walk-opt-chip:hover {
-  border-color: var(--border-strong);
+  background: var(--surface-3-hover);
   color: var(--text);
 }
 .walk-opt-chip.active {
-  border-color: var(--primary);
-  background: rgba(37, 99, 235, 0.08);
-  color: var(--primary);
+  border-color: rgba(37, 99, 235, 0.35);
+  background: var(--primary-soft);
+  color: var(--primary-dark);
   font-weight: 500;
 }
 /* 单选组（横向等分撑满弹窗宽度） */
@@ -8925,12 +8971,10 @@ button.switch:disabled {
 [data-theme='dark'] .auto-walk-empty {
   background: linear-gradient(180deg, #1d2430 0%, #1a2029 70%);
 }
-[data-theme='dark'] .walk-opt-chip {
-  background: var(--surface-raised);
-  border-color: var(--border-emphasis);
-}
 [data-theme='dark'] .walk-opt-chip.active {
-  background: rgba(59, 130, 246, 0.16);
+  background: rgba(59, 130, 246, 0.18);
+  border-color: rgba(79, 141, 253, 0.45);
+  color: var(--primary-dark);
 }
 [data-theme='dark'] .walk-opt-radio {
   background: var(--surface-raised);
@@ -9343,6 +9387,11 @@ button.switch:disabled {
   gap: 8px;
   /* 端类型等信息与标题/Logo 拉开间距；与标题 margin-bottom 8px 折叠后取 18px（原 8px） */
   margin-top: 16px;
+}
+/* 横幅内端标签 / Figma 设计稿标签下方：新增对比组入口（自对比组管理栏移入） */
+.detail-meta-sub {
+  display: flex;
+  margin-top: 12px;
 }
 .detail-actions {
   position: absolute;
@@ -15680,6 +15729,20 @@ body.bg-pill-visible .toast-viewport {
   border-color: var(--primary);
 }
 
+/* 横幅内「新增对比组」：跟随端标签 / Figma 链接的胶囊风格（虚线灰样式在渐变横幅上对比不足） */
+.detail-meta-sub .group-add {
+  padding: 3px 10px;
+  border: 1px dashed color-mix(in srgb, var(--primary) 45%, transparent);
+  border-radius: 999px;
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.detail-meta-sub .group-add:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
 /* 组标签右键菜单：fixed 小浮层（重命名 / 修改图片 / 删除本组）；
    背景用不透明 --card-bg（同 USelect 弹层），--card 变量不存在会解析为透明导致下层透出 */
 .ctx-menu {
@@ -15725,95 +15788,22 @@ body.bg-pill-visible .toast-viewport {
   color: var(--danger);
 }
 
-/* 新增对比组弹窗：双图选择格与错误提示 */
-.gc-img-cell {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  flex: 1;
+/* 新增对比组 / 修改图片弹窗：双上传位与新建页同构（.upload-box）；弹窗拉宽适配并排展示，超高时内部滚动 */
+.modal.group-slots-modal {
+  width: 760px;
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+}
+
+/* 弹窗内双上传位并排：允许收缩避免长提示溢出 */
+.group-slots-modal .upload-box {
   min-width: 0;
 }
 
-.gc-img-preview {
-  position: relative;
-  display: flex;
-  width: 100%;
-  aspect-ratio: 16 / 10;
-  overflow: hidden;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--fill-soft);
-}
-
-.gc-img-preview img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-
-.gc-img-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  flex: 1;
-  color: var(--text-3);
-  font-size: var(--fs-12);
-  text-align: center;
-}
-
-/* 空态次级提示：支持拖拽/粘贴上传 */
-.gc-img-hint {
-  font-style: normal;
-  font-size: var(--fs-11);
-  color: var(--text-3);
-  opacity: 0.85;
-}
-
-/* 空态「选择图片」按钮与提示文案间距 */
-.gc-img-empty .btn-secondary {
-  margin-top: 6px;
-}
-
-/* 画板右上角移除按钮：半透明深底圆形叉，悬停转危险色 */
-.gc-img-remove {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  z-index: 2;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: none;
-  border-radius: 50%;
-  background: rgba(15, 23, 42, 0.55);
-  color: #fff;
-  cursor: pointer;
-  transition: background 0.15s ease;
-}
-
-.gc-img-remove:hover {
-  background: var(--danger);
-}
-
-/* 嵌入画板底部居中的「替换图片」按钮（叠在图片上方） */
-.gc-img-replace {
-  position: absolute;
-  bottom: 10px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 2;
-}
-
-/* 拖拽悬停高亮：描边转主色实线 + 主色浅底 */
-.gc-img-cell.dragover .gc-img-preview {
-  border-color: var(--primary);
-  border-style: solid;
-  background: var(--primary-soft);
+/* 采集入口锁定态（开发页采集需先有设计稿）：视觉弱化但保持可点击，点击 toast 提示 */
+.upload-actions .btn-secondary.is-locked {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .gc-error {
@@ -15854,41 +15844,74 @@ body.bg-pill-visible .toast-viewport {
   margin-bottom: 14px;
 }
 
+/* 组名双态重命名：显示态 = 文本按钮（悬停露铅笔），点击进入编辑态内联输入框 */
 .group-draft-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: var(--fs-13);
-  font-weight: 600;
-  color: var(--text-2);
-}
-
-/* 组名内联编辑：静默态与纯文本一致，悬停/聚焦露出底色（--fill 双主题自适应） */
-input.group-draft-name {
   padding: 2px 6px;
   margin: -2px -6px;
   border: none;
   border-radius: 6px;
   background: transparent;
-  outline: none;
   font-family: inherit;
-  cursor: text;
-}
-
-input.group-draft-name::placeholder {
-  color: var(--text-3);
+  font-size: var(--fs-13);
   font-weight: 600;
+  color: var(--text-2);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s ease;
 }
 
-input.group-draft-name:hover,
-input.group-draft-name:focus {
+.group-draft-name:hover {
   background: var(--fill);
 }
 
-input.group-draft-name:focus {
-  box-shadow: inset 0 0 0 1px var(--border-strong, var(--border));
+.gdn-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 默认名预览（未自定义）：次级灰弱化 */
+.group-draft-name.is-default .gdn-text {
+  color: var(--text-3);
+}
+
+.gdn-pencil {
+  flex-shrink: 0;
+  opacity: 0;
+  color: var(--text-3);
+  transition: opacity 0.15s ease;
+}
+
+.group-draft-name:hover .gdn-pencil,
+.group-draft-name:focus-visible .gdn-pencil {
+  opacity: 0.9;
+}
+
+/* 组名内联编辑输入框：聚焦露出主色描边 */
+.group-draft-name-edit {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 6px;
+  background: var(--card-bg);
+  font-family: inherit;
+  font-size: var(--fs-13);
+  font-weight: 600;
+  color: var(--text-2);
+  outline: none;
+}
+
+.group-draft-name-edit:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-soft);
 }
 
 .group-draft-del {
@@ -15927,82 +15950,27 @@ input.group-draft-name:focus {
   margin-bottom: 0;
 }
 
-/* ===== 新增对比组弹窗：来源 Segmented（上传图片 / 输入 URL） ===== */
-.group-src-seg {
-  display: flex;
-  width: 100%;
-  margin-bottom: 14px;
-}
-
-.group-src-seg .segment-item {
-  flex: 1;
-}
-
-/* ===== 新增对比组弹窗：URL 建组后的弹窗内自动采集（双图条目 + 迷你预览） ===== */
-.gc-capture {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.gc-cap-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.gc-cap-label {
-  flex: 1;
-  min-width: 0;
-  font-size: var(--fs-13);
-  color: var(--text-1);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.gc-cap-thumb {
-  width: 96px;
-  height: 54px;
-  flex-shrink: 0;
-  object-fit: cover;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--fill-soft);
-}
-
-span.gc-cap-thumb-empty {
-  display: inline-block;
-}
-
-.gc-cap-state {
-  flex-shrink: 0;
-  font-size: var(--fs-12);
-  color: var(--text-3);
-  white-space: nowrap;
-}
-
-.gc-cap-state.st-done {
-  color: var(--success-text);
-}
-
-.gc-cap-state.st-failed {
-  color: var(--danger);
-}
-
-.gc-cap-act {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
 /* 开发页采集迷你预览容器：裁切滚动内容，固定展示高度 */
 .gc-preview {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   overflow: hidden;
   background: var(--fill-soft);
+}
+
+/* 开发采集失败提示行内的重试按钮 */
+.gc-dev-retry {
+  margin-left: 8px;
+  color: var(--primary);
+}
+
+/* ===== 链接输入弹窗：叠于宿主弹窗之上（表单 mask 基础上再抬一层） ===== */
+.link-input-mask {
+  z-index: calc(var(--z-overlay) + 100);
+}
+
+.link-input-modal {
+  width: min(440px, calc(100vw - 48px));
 }
 
 /* ===== DevShotCapturer：开发页截图采集器（内嵌迷你预览 + 过程提示条） ===== */

@@ -76,7 +76,6 @@ function CheckChips({
             className={`chip chip-lg walk-opt-chip ${active ? 'active' : ''}`}
             onClick={() => onChange(active ? value.filter((k) => k !== o.key) : [...value, o.key])}
           >
-            {active ? '✓ ' : ''}
             {o.label}
           </button>
         )
@@ -225,7 +224,7 @@ export function WalkCheckOptionsModal({
               onSkillChange(picked)
             }}
           >
-            {t('save')}
+            {t('startWalk')}
           </button>
         </>
       }

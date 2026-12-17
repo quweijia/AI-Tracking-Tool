@@ -261,6 +261,8 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
   const probeRetryRef = useRef(false)
   /** 自定义检查项与容差（config 持久化） */
   const [checkOptions, setCheckOptions] = useState<WalkCheckOptions>(DEFAULT_WALK_CHECK_OPTIONS)
+  /** 走查执行链读检查项走 ref：弹窗「开始 AI 走查」保存后立即发起，直接读 state 会命中批处理前的旧闭包 */
+  const checkOptionsRef = useRef<WalkCheckOptions>(DEFAULT_WALK_CHECK_OPTIONS)
   const [tolerance, setTolerance] = useState<ToleranceConfig>(DEFAULT_TOLERANCE)
   const [checkOpen, setCheckOpen] = useState(false)
   const [tolOpen, setTolOpen] = useState(false)
@@ -345,7 +347,8 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
   // ===== 初始化：读取配置 + 加载走查双图 =====
   useEffect(() => {
     void window.electronAPI.getConfig().then((c) => {
-      setCheckOptions(checkOptionsFromConfig(c))
+      checkOptionsRef.current = checkOptionsFromConfig(c)
+      setCheckOptions(checkOptionsRef.current)
       setTolerance(toleranceFromConfig(c))
       setAdvancedDebug(c.walkAdvancedDebug === true)
       setLayeredEnabled(
@@ -489,6 +492,38 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
   const startWalk = async () => {
     // 采集进行中仍禁止；AI 识别中放行（确认后先中断旧任务再重走）
     if (embedSending) return
+    // 双图直识：组内双图已就位（创建/采集成功后落盘、上一轮走查结果）→ 直接进行 AI 识别，
+    // 不再重读 Figma 设计稿、也不再重采开发 URL；程序轨校验依赖采集回传的页面 DOM，直识路径跳过
+    const cachedRun = walkRunCache.get(group.id)
+    if (walkDesignUrl && walkShotUrl) {
+      if (!(await confirmDialog({ message: t('rewalkConfirm'), tone: 'danger' }))) {
+        return
+      }
+      // 中断本页进行中的 AI 任务（等待中的识别结果将被丢弃），避免旧结果写回新一轮
+      useAiTasksStore
+        .getState()
+        .tasks.filter((tk) => tk.pageId === page.id && tk.status === 'running')
+        .forEach((tk) => useAiTasksStore.getState().interrupt(tk.id))
+      setRunning(true)
+      setMsg({ ok: true, text: t('aiRunning') })
+      try {
+        const cfg = await window.electronAPI.getConfig()
+        const lastRun: LastRunCache = {
+          designDataUrl: walkDesignUrl,
+          shotDataUrl: walkShotUrl,
+          designRoot: cachedRun?.designRoot,
+          domRoot: cachedRun?.domRoot,
+          viewport: cachedRun?.viewport,
+          frameSize: designSize ?? cachedRun?.frameSize
+        }
+        lastRunRef.current = lastRun
+        walkRunCache.set(group.id, lastRun)
+        await runAiVisual(lastRun, cfg, [], [])
+      } finally {
+        setRunning(false)
+      }
+      return
+    }
     const devUrl = resolveDevUrl(group.devUrl ?? '')
     if (!devUrl) {
       setMsg({ ok: false, text: t('errNoDevUrl') })
@@ -664,14 +699,143 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
     createdAt: Date.now() + i
   })
 
+  /**
+   * AI 视觉走查阶段：模型校验 → 注册后台任务 → aiAnnotate → 去重落库 → 收尾。
+   * 完整采集链路（handleCaptured，携带程序轨三校验结果）与「双图直识」（startWalk 内组内双图已就位时，
+   * 不重读 Figma 设计稿、不重采开发 URL）共用；progRows 传程序轨已落库问题行、specToks 传规范 Token。
+   */
+  const runAiVisual = async (
+    lastRun: {
+      designDataUrl: string
+      shotDataUrl: string
+      designRoot?: unknown
+      domRoot?: unknown
+      viewport?: { width: number; height: number }
+      frameSize?: { width: number; height: number }
+    },
+    cfg: Record<string, unknown>,
+    progRows: Issue[],
+    specToks: SpecCheckToken[]
+  ) => {
+    /** 后台任务 id（注册前出错时为 null，catch 里按需上报失败） */
+    let taskId: string | null = null
+    try {
+      // AI 视觉走查：按自定义检查项注入 prompt，标注设计规范问题（已停用的模型不参与）
+      const models = ((cfg.aiModels as { id: string; enabled?: boolean }[] | undefined) ?? []).filter(
+        (m) => m.enabled !== false
+      )
+      const modelId = (cfg.aiDefaultModelId as string | undefined) ?? models[0]?.id ?? ''
+      if (!modelId) {
+        const progCount = progRows.length
+        setMsg({
+          ok: false,
+          text: progCount ? `${t('errNoModel')} ${t('progFound', { count: progCount })}` : t('errNoModel')
+        })
+        return
+      }
+      // 注册后台任务：切换页面不影响识别，返回页面时从这里恢复状态
+      taskId = useAiTasksStore.getState().start(page.id, page.projectId, page.pageName, group.id)
+      setMsg({ ok: true, text: t('aiRunning') })
+      // 自动走查技能集：与手动标注页同一套拼接规则，把选中技能转为指引文本注入识别请求
+      const skillGuides = buildSkillGuides(skills, skillIds)
+      const res = await window.electronAPI.aiAnnotate({
+        modelId,
+        pageName: page.pageName,
+        platformLabel: '',
+        designDataUrl: lastRun.designDataUrl,
+        shotDataUrl: lastRun.shotDataUrl,
+        walkOptions: {
+          dimensionLabels: WALK_DIMENSIONS.filter((d) => checkOptionsRef.current.dimensions.includes(d.key)).map(
+            (d) => d.label
+          ),
+          depth: checkOptionsRef.current.depth,
+          analysisLabels: WALK_ANALYSES.filter((a) => checkOptionsRef.current.analysis.includes(a.key)).map(
+            (a) => a.label
+          ),
+          style: checkOptionsRef.current.style,
+          specSummary: specToks.length ? formatSpecSummary(specToks) : undefined
+        },
+        skillGuides: skillGuides.length ? skillGuides : undefined
+      })
+      // 任务被用户中断：丢弃结果，不落库
+      if (useAiTasksStore.getState().tasks.find((tk) => tk.id === taskId)?.status === 'interrupted') {
+        useAiTasksStore.getState().clear(taskId)
+        return
+      }
+      if (!res.ok) {
+        // 失败信息由工作台顶部通知条（aiTasks 任务恢复提示）展示，卡片下不再重复提示
+        useAiTasksStore.getState().finish(taskId, false, res.message)
+        // 高级调试开启时，AI 失败也补跑一次结构化 diff（有精确还原调试需求的开发用）
+        if (cfg.walkAdvancedDebug === true) await runStructured({ force: true })
+        return
+      }
+      // 覆盖未审核的旧视觉候选后落库
+      const unconfirmed = walkIssues.filter((i) => i.source === 'visual' && i.isAISuggested && !i.aiConfirmed)
+      if (unconfirmed.length) await db.issues.bulkDelete(unconfirmed.map((i) => i.id))
+      // 分级兜底：AI 显式 level 优先保留；缺失/对比度关键词兜底归入备选（P3，默认不生成画布标注）
+      const leveled = applyWalkIssueLevels(res.issues ?? [])
+      const optionalCount = leveled.filter((i) => i.level === 'optional').length
+      if (leveled.length) {
+        console.log(
+          `[ISSUE_LEVEL] visual 轨分级：共 ${leveled.length} 条，其中 ${optionalCount} 条归入备选（默认不生成画布标注，勾选后加入清单）`
+        )
+      }
+      // AI 结果转 Issue：测量标注换算 px、吸色标注双图取样，再与结构化差异去重落库
+      const visualRows = await aiAnnotationsToIssues(
+        page.id,
+        leveled,
+        lastRun.designDataUrl,
+        lastRun.shotDataUrl,
+        { imgSet: 'walk' }
+      )
+      // AI 视觉框吸附到 DOM/Figma 真实元素矩形，消除模型坐标估算偏移
+      refineAiRects(visualRows, {
+        domRoot: lastRun.domRoot as StyleNode | null,
+        viewport: lastRun.viewport,
+        designRoot: lastRun.designRoot as StyleNode | null,
+        frameSize: lastRun.frameSize
+      })
+      const { visual, visualSaved } = await saveIssues([], visualRows, progRows)
+      const total = res.issues?.length ?? 0
+      let doneText = total ? t('visualDone', { count: visual, dup: total - visual }) : t('visualDoneNone')
+      const specCount = progRows.filter((r) => r.source === 'spec').length
+      const elementCount = progRows.filter((r) => r.source === 'element').length
+      const a11yCount = progRows.filter((r) => r.source === 'a11y').length
+      if (specCount) doneText += ` ${t('specFound', { count: specCount })}`
+      if (elementCount) doneText += ` ${t('elementFound', { count: elementCount })}`
+      if (a11yCount) doneText += ` ${t('a11yFound', { count: a11yCount })}`
+      useAiTasksStore.getState().finish(taskId, true, doneText)
+      // 完成通知只保留工作台顶部通知条（随 finish 消息展示）；卡片下运行中提示清除，避免结果重复出现两条
+      setMsg(null)
+      // 记录本次走查运行元信息（模块3 技能效果统计：localStorage，问题本体联查当前问题库）
+      setWalkRuns(
+        appendWalkRun({
+          ts: Date.now(),
+          pageId: page.id,
+          pageName: page.pageName,
+          skillUsed: skillGuides.length > 0,
+          skillNames: skills.filter((s) => skillIds.includes(s.id)).map((s) => s.name),
+          issueIds: visualSaved.map((i) => i.id)
+        })
+      )
+      // 高级调试开启时，AI 完成后自动补跑一次结构化 diff
+      if (cfg.walkAdvancedDebug === true) await runStructured({ force: true })
+    } catch (err) {
+      const errText = err instanceof Error ? err.message : String(err)
+      // 已注册后台任务的异常由顶部通知条展示；未注册时保留卡片下提示
+      if (taskId) useAiTasksStore.getState().finish(taskId, false, errText)
+      else setMsg({ ok: false, text: errText })
+    } finally {
+      setRunning(false)
+    }
+  }
+
   // ===== 采集回传 → 保存双图 → 程序轨校验（Token / 元素清单 / 可选 a11y）→ AI 视觉走查 =====
   const handleCaptured = async (cap: WalkCapture) => {
     // 采集窗口结束（此后由 AI 任务状态接管按钮进行中显示）
     useAiTasksStore.getState().endCapture(page.id)
     setRunning(true)
     setMsg({ ok: true, text: t('capturedReading') })
-    /** 后台任务 id（注册前出错时为 null，catch 里按需上报失败） */
-    let taskId: string | null = null
     try {
       const cfg = await window.electronAPI.getConfig()
       /** 设计侧数据：优先 Figma 画板截图与结构树；无 Figma 链接 / 拉取失败回退组内设计图（新建时自动采集 / 手动上传） */
@@ -733,7 +897,7 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
       try {
         // 「设计 Token 合规校验」开关（自定义检查项）：关闭时跳过 Token 读取，规范校验与 AI prompt 规范摘要一并停用；
         // 设计规范功能整体关闭（设置页「通用」）时同样跳过——自动走查只对比开发稿与设计稿，不做规范校验
-        const specCheckOn = checkOptions.specCheck && cfg.specMenuEnabled !== false
+        const specCheckOn = checkOptionsRef.current.specCheck && cfg.specMenuEnabled !== false
         if (specCheckOn) specToks = await loadProjectSpecTokens(page.projectId, page.platform)
         if (specToks.length && cap.domRoot) {
           const violations = checkSpec(cap.domRoot as StyleNode, specToks, cap.viewport, toleranceFromConfig(cfg))
@@ -760,7 +924,9 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
             cap.viewport
           )
           // 「组件缺失」类识别易误判：受「组件存在性识别校验」开关控制（默认关闭），关闭时不产出该类发现
-          const kept = checkOptions.componentCheck ? findings : findings.filter((f) => f.kind !== 'element-missing')
+          const kept = checkOptionsRef.current.componentCheck
+            ? findings
+            : findings.filter((f) => f.kind !== 'element-missing')
           if (findings.length) {
             // 覆盖上一轮元素清单结果（程序生成行无人工确认态，状态随重跑重置；旧行删除保持全量，不按开关过滤）
             const oldElement = walkIssues.filter((i) => i.source === 'element')
@@ -776,7 +942,7 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
       // ===== 程序轨：无障碍 a11y 检查（默认关闭，自定义检查项中按需开启）=====
       let a11yRows: Issue[] = []
       try {
-        if (checkOptions.a11y && cap.domRoot) {
+        if (checkOptionsRef.current.a11y && cap.domRoot) {
           const findings = checkA11y(cap.domRoot as StyleNode, cap.viewport)
           if (findings.length) {
             const oldA11y = walkIssues.filter((i) => i.source === 'a11y')
@@ -789,104 +955,12 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
       } catch {
         // a11y 检查失败不阻断走查主流程
       }
-      // AI 视觉走查：按自定义检查项注入 prompt，标注设计规范问题（已停用的模型不参与）
-      const models = ((cfg.aiModels as { id: string; enabled?: boolean }[] | undefined) ?? []).filter((m) => m.enabled !== false)
-      const modelId = (cfg.aiDefaultModelId as string | undefined) ?? models[0]?.id ?? ''
-      if (!modelId) {
-        const progCount = specRows.length + elementRows.length + a11yRows.length
-        setMsg({
-          ok: false,
-          text: progCount ? `${t('errNoModel')} ${t('progFound', { count: progCount })}` : t('errNoModel')
-        })
-        return
-      }
-      // 注册后台任务：切换页面不影响识别，返回页面时从这里恢复状态
-      taskId = useAiTasksStore.getState().start(page.id, page.projectId, page.pageName, group.id)
-      setMsg({ ok: true, text: t('aiRunning') })
-      // 自动走查技能集：与手动标注页同一套拼接规则，把选中技能转为指引文本注入识别请求
-      const skillGuides = buildSkillGuides(skills, skillIds)
-      const res = await window.electronAPI.aiAnnotate({
-        modelId,
-        pageName: page.pageName,
-        platformLabel: '',
-        designDataUrl: lastRun.designDataUrl,
-        shotDataUrl: lastRun.shotDataUrl,
-        walkOptions: {
-          dimensionLabels: WALK_DIMENSIONS.filter((d) => checkOptions.dimensions.includes(d.key)).map((d) => d.label),
-          depth: checkOptions.depth,
-          analysisLabels: WALK_ANALYSES.filter((a) => checkOptions.analysis.includes(a.key)).map((a) => a.label),
-          style: checkOptions.style,
-          specSummary: specToks.length ? formatSpecSummary(specToks) : undefined
-        },
-        skillGuides: skillGuides.length ? skillGuides : undefined
-      })
-      // 任务被用户中断：丢弃结果，不落库
-      if (useAiTasksStore.getState().tasks.find((t) => t.id === taskId)?.status === 'interrupted') {
-        useAiTasksStore.getState().clear(taskId)
-        return
-      }
-      if (!res.ok) {
-        // 失败信息由工作台顶部通知条（aiTasks 任务恢复提示）展示，卡片下不再重复提示
-        useAiTasksStore.getState().finish(taskId, false, res.message)
-        // 高级调试开启时，AI 失败也补跑一次结构化 diff（有精确还原调试需求的开发用）
-        if (cfg.walkAdvancedDebug === true) await runStructured({ force: true })
-        return
-      }
-      // 覆盖未审核的旧视觉候选后落库
-      const unconfirmed = walkIssues.filter((i) => i.source === 'visual' && i.isAISuggested && !i.aiConfirmed)
-      if (unconfirmed.length) await db.issues.bulkDelete(unconfirmed.map((i) => i.id))
-      // 分级兜底：AI 显式 level 优先保留；缺失/对比度关键词兜底归入备选（P3，默认不生成画布标注）
-      const leveled = applyWalkIssueLevels(res.issues ?? [])
-      const optionalCount = leveled.filter((i) => i.level === 'optional').length
-      if (leveled.length) {
-        console.log(
-          `[ISSUE_LEVEL] visual 轨分级：共 ${leveled.length} 条，其中 ${optionalCount} 条归入备选（默认不生成画布标注，勾选后加入清单）`
-        )
-      }
-      // AI 结果转 Issue：测量标注换算 px、吸色标注双图取样，再与结构化差异去重落库
-      const visualRows = await aiAnnotationsToIssues(
-        page.id,
-        leveled,
-        lastRun.designDataUrl,
-        lastRun.shotDataUrl,
-        { imgSet: 'walk' }
-      )
-      // AI 视觉框吸附到 DOM/Figma 真实元素矩形，消除模型坐标估算偏移
-      refineAiRects(visualRows, {
-        domRoot: lastRun.domRoot as StyleNode | null,
-        viewport: lastRun.viewport,
-        designRoot: lastRun.designRoot,
-        frameSize: lastRun.frameSize
-      })
-      const { visual, visualSaved } = await saveIssues([], visualRows, [...specRows, ...elementRows, ...a11yRows])
-      const total = res.issues?.length ?? 0
-      let doneText = total
-        ? t('visualDone', { count: visual, dup: total - visual })
-        : t('visualDoneNone')
-      if (specRows.length) doneText += ` ${t('specFound', { count: specRows.length })}`
-      if (elementRows.length) doneText += ` ${t('elementFound', { count: elementRows.length })}`
-      if (a11yRows.length) doneText += ` ${t('a11yFound', { count: a11yRows.length })}`
-      useAiTasksStore.getState().finish(taskId, true, doneText)
-      // 完成通知只保留工作台顶部通知条（随 finish 消息展示）；卡片下运行中提示清除，避免结果重复出现两条
-      setMsg(null)
-      // 记录本次走查运行元信息（模块3 技能效果统计：localStorage，问题本体联查当前问题库）
-      setWalkRuns(
-        appendWalkRun({
-          ts: Date.now(),
-          pageId: page.id,
-          pageName: page.pageName,
-          skillUsed: skillGuides.length > 0,
-          skillNames: skills.filter((s) => skillIds.includes(s.id)).map((s) => s.name),
-          issueIds: visualSaved.map((i) => i.id)
-        })
-      )
-      // 高级调试开启时，AI 完成后自动补跑一次结构化 diff
-      if (cfg.walkAdvancedDebug === true) await runStructured({ force: true })
+      // AI 视觉走查：与「双图直识」（startWalk 组内双图已就位时，不重读 Figma / 不重采开发 URL）共用阶段函数
+      await runAiVisual(lastRun, cfg, [...specRows, ...elementRows, ...a11yRows], specToks)
     } catch (err) {
       const errText = err instanceof Error ? err.message : String(err)
-      // 已注册后台任务的异常由顶部通知条展示；未注册时（加载页面 / 采集阶段失败）保留卡片下提示
-      if (taskId) useAiTasksStore.getState().finish(taskId, false, errText)
-      else setMsg({ ok: false, text: errText })
+      // 未注册后台任务（加载页面 / 采集阶段失败）的异常保留卡片下提示
+      setMsg({ ok: false, text: errText })
     } finally {
       setRunning(false)
     }
@@ -944,7 +1018,7 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
     try {
       const cfg = await window.electronAPI.getConfig()
       // 检查深度映射：容差倍率（宽松 ×2 / 标准 ×1 / 严格 ÷2）；宽高与内边距/间距仅严格模式比对
-      const factor = checkOptions.depth === 'loose' ? 2 : checkOptions.depth === 'strict' ? 0.5 : 1
+      const factor = checkOptionsRef.current.depth === 'loose' ? 2 : checkOptionsRef.current.depth === 'strict' ? 0.5 : 1
       const base = toleranceFromConfig(cfg)
       const tolerance = {
         size: base.size * factor,
@@ -959,7 +1033,7 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
         domRoot: run.domRoot as never,
         tolerance,
         viewport: run.viewport ?? { width: figmaWidth ?? 1440, height: figmaHeight ?? WALK_VP_HEIGHT },
-        includeSizeSpacing: checkOptions.depth === 'strict'
+        includeSizeSpacing: checkOptionsRef.current.depth === 'strict'
       })
       // 分层旁路结果：仅摘要展示与明细抽屉（不落库、不进问题清单、不进报告）
       const layered = cmp.layered?.enabled ? cmp.layered : null
@@ -1252,11 +1326,13 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
     }
   }, [])
 
-  /** 保存自定义检查项 */
-  const saveCheckOptions = (opts: WalkCheckOptions) => {
+  /** 弹窗主按钮「开始 AI 走查」：保存自定义检查项并立即以该配置发起走查 */
+  const saveAndStartWalk = (opts: WalkCheckOptions) => {
+    checkOptionsRef.current = opts
     setCheckOptions(opts)
     void window.electronAPI.setConfig('walkCheckOptions', opts)
     setCheckOpen(false)
+    void startWalk()
   }
 
   /** 保存容差（仅作用于高级调试的结构化 diff） */
@@ -1600,7 +1676,7 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
             localStorage.setItem(SKILL_DEFAULT_KEY, JSON.stringify(ids))
             setMsg({ ok: true, text: t('skillDefaultSaved') })
           }}
-          onSave={saveCheckOptions}
+          onSave={saveAndStartWalk}
           onCancel={() => setCheckOpen(false)}
         />
       )}

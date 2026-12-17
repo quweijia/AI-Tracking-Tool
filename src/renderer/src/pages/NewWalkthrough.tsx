@@ -4,36 +4,38 @@ import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEve
 import { useTranslation } from 'react-i18next'
 import { db, genId, bySort, Platform, PLATFORM_LABELS, Folder } from '../db'
 import DevBrowser, { type DevBrowserHandle } from '../components/DevBrowser'
+import LinkInputModal from '../components/LinkInputModal'
 import USelect from '../components/USelect'
 import UTreeSelect, { type UTreeNode } from '../components/UTreeSelect'
 import ProjectModal from '../components/ProjectModal'
 import FolderModal from '../components/FolderModal'
 import { SpecPlatIcon } from '../components/Layout'
 import { FolderIconGlyph } from '../components/FolderIcon'
+import { showToast } from '../components/Toast'
 
 interface PickedImage {
   relativePath: string
   dataUrl: string
 }
 
-/** 对比组草稿（新建页多组创建）：kind=images 上传双图（manual 组）/ kind=urls 填 Figma+开发链接（auto 组），
- *  由组头 Segmented 切换；提交时按序落库 compareGroups */
+/** 对比组草稿（新建页多组创建）：每个槽位可上传图片，或经「Figma 自动采集 / 开发 URL 采集」
+ *  弹窗输入链接即时采集回填；figmaUrl/devUrl 记录采集来源（有则随组落库供画布重新采集） */
 interface GroupDraft {
   id: string
-  /** 组名（可自定义）：空 = 未自定义，占位显示并将回退默认命名（首组页面名 / 其余「对比组 N」） */
+  /** 组名（可自定义）：空 = 未自定义，显示默认名预览并回退默认命名（首组页面名 / 其余「对比组 N」） */
   name: string
-  kind: 'images' | 'urls'
+  /** Figma 采集来源链接（确认采集时写入；仅上传图片时为空） */
   figmaUrl: string
+  /** 开发页采集来源链接（确认采集时写入；仅上传图片时为空） */
   devUrl: string
   design: PickedImage | null
   screenshot: PickedImage | null
 }
 
-/** 新建空白草稿（默认上传图片，与旧行为一致） */
-const newGroupDraft = (kind: GroupDraft['kind']): GroupDraft => ({
+/** 新建空白草稿：双槽位为空（上传或链接采集后即完备） */
+const newGroupDraft = (): GroupDraft => ({
   id: genId(),
   name: '',
-  kind,
   figmaUrl: '',
   devUrl: '',
   design: null,
@@ -91,12 +93,24 @@ export default function NewWalkthrough() {
   const [folderId, setFolderId] = useState(initialFolderId)
   const [pageName, setPageName] = useState('')
   const [platform, setPlatform] = useState<Platform>('h5')
-  /** 对比组草稿（多组创建）：kind=images 上传双图 / kind=urls 填 Figma+开发链接，组头 Segmented 切换；
-   *  提交时按序落库 compareGroups，首组内容同步写页面级字段（旧读取路径兼容），首组默认上传图片与旧行为一致 */
-  const [groups, setGroups] = useState<GroupDraft[]>([newGroupDraft('images')])
-  /** 局部更新某组草稿（上传图片 / 填链接 / 切 Segmented） */
+  /** 对比组草稿（多组创建）：双槽位上传或链接采集，提交时按序落库 compareGroups，
+   *  首组内容同步写页面级字段（旧读取路径兼容） */
+  const [groups, setGroups] = useState<GroupDraft[]>([newGroupDraft()])
+  /** 局部更新某组草稿（上传图片 / 确认采集链接 / 组名编辑） */
   const updateGroup = (gid: string, patch: Partial<GroupDraft>) =>
     setGroups((gs) => gs.map((g) => (g.id === gid ? { ...g, ...patch } : g)))
+  /** 组名编辑态（点击组名进入编辑，Enter/失焦确认、Esc 取消）：目标组 + 编辑中的草稿值 */
+  const [nameEdit, setNameEdit] = useState<{ gid: string; draft: string } | null>(null)
+  /** 默认组名预览：首组跟随页面名（未填时按序号），其余按序号命名 */
+  const defaultGroupName = (i: number) =>
+    i === 0 ? pageName.trim() || t('groupNameN', { n: 1 }) : t('groupNameN', { n: i + 1 })
+  /** 提交组名编辑：非空才写入，避免误触清空自定义名 */
+  const commitNameEdit = () => {
+    if (!nameEdit) return
+    const trimmed = nameEdit.draft.trim()
+    if (trimmed) updateGroup(nameEdit.gid, { name: trimmed })
+    setNameEdit(null)
+  }
   /** 下拉内快捷新建：项目 / 文件夹弹窗开关（创建成功后自动选中最新一条） */
   const [creatingProject, setCreatingProject] = useState(false)
   const [creatingFolder, setCreatingFolder] = useState(false)
@@ -208,6 +222,8 @@ export default function NewWalkthrough() {
   /** 进行中的采集（组 + 目标）：同时仅允许一个采集任务，按钮按组回显「采集中…」 */
   const [capturing, setCapturing] = useState<{ gid: string; kind: 'figma' | 'dev' } | null>(null)
   const [captureErr, setCaptureErr] = useState('')
+  /** 链接输入弹窗：记录目标组与采集目标（figma=设计稿 / dev=开发截图），确认后写链接并立即采集 */
+  const [linkModal, setLinkModal] = useState<{ gid: string; kind: 'figma' | 'dev' } | null>(null)
   /** 首次点击「开发 URL 采集」后挂载的隐藏采集画板（fixed + 透明 + 不挡交互，采集管线与自动走查一致） */
   const [devCaptureUrl, setDevCaptureUrl] = useState('')
   const [devViewport, setDevViewport] = useState({ width: 1440, height: 900 })
@@ -226,10 +242,10 @@ export default function NewWalkthrough() {
     [stageWin, devViewport]
   )
 
-  /** Figma 自动采集：按组内 Figma 链接拉取画板截图落盘并回填该组设计稿 */
-  const captureDesign = async (gid: string) => {
+  /** Figma 自动采集：按链接拉取画板截图落盘并回填该组设计稿（链接经弹窗确认后传入并写入草稿） */
+  const captureDesign = async (gid: string, urlRaw: string) => {
     const g = groups.find((x) => x.id === gid)
-    const figRaw = g?.figmaUrl.trim()
+    const figRaw = urlRaw.trim()
     if (!g || !figRaw || capturing) return
     setCaptureErr('')
     setCapturing({ gid, kind: 'figma' })
@@ -251,10 +267,11 @@ export default function NewWalkthrough() {
     }
   }
 
-  /** 开发 URL 自动采集：隐藏挂载 DevBrowser 加载页面 → runCapture 整页截图（视口对齐 Figma 画板，缺省 1440×900），按组落图 */
-  const captureDevShot = async (gid: string) => {
+  /** 开发 URL 自动采集：隐藏挂载 DevBrowser 加载页面 → runCapture 整页截图（视口对齐 Figma 画板，
+      缺省 1440×900），按组落图（链接经弹窗确认后传入并写入草稿） */
+  const captureDevShot = async (gid: string, urlRaw: string) => {
     const g = groups.find((x) => x.id === gid)
-    const raw = g?.devUrl.trim()
+    const raw = urlRaw.trim()
     if (!g || !raw || capturing) return
     setCaptureErr('')
     setCapturing({ gid, kind: 'dev' })
@@ -293,9 +310,17 @@ export default function NewWalkthrough() {
     }
   }
 
-  /** 组内容完备：图片组双图已传 / 链接组两条链接已填；所有组完备才可创建 */
-  const groupReady = (g: GroupDraft) =>
-    g.kind === 'images' ? g.design !== null && g.screenshot !== null : g.figmaUrl.trim() !== '' && g.devUrl.trim() !== ''
+  /** 组内容完备：双槽位均有图（上传或采集落盘均可）；所有组完备才可创建 */
+  const groupReady = (g: GroupDraft) => g.design !== null && g.screenshot !== null
+
+  /** 链接弹窗确认：写入对应来源链接并立即采集（图与链接同步落草稿） */
+  const confirmLink = (url: string) => {
+    if (!linkModal) return
+    const { gid, kind } = linkModal
+    setLinkModal(null)
+    updateGroup(gid, kind === 'figma' ? { figmaUrl: url } : { devUrl: url })
+    void (kind === 'figma' ? captureDesign(gid, url) : captureDevShot(gid, url))
+  }
 
   /** 同层级命名查重：同一项目、同一文件夹下的其他页面同名时提示并支持跳转 */
   const duplicatePage = useLiveQuery(() => {
@@ -326,36 +351,37 @@ export default function NewWalkthrough() {
     const pageId = genId()
     const first = groups[0]
     const base = Date.now()
-    // 页面级字段写入首组内容：旧读取路径（导出报告、默认组兜底迁移等）继续可用
+    // 页面级字段写入首组内容（图片路径与采集链接有则写）：旧读取路径（导出报告、默认组兜底迁移等）继续可用
     await db.pages.add({
       id: pageId,
       folderId: folderId || undefined,
       projectId: effectiveProjectId,
       pageName: pageName.trim(),
       platform,
-      figmaUrl: first.kind === 'urls' ? normUrl(first.figmaUrl, 'https') || undefined : undefined,
-      devUrl: first.kind === 'urls' ? normUrl(first.devUrl, 'http') || undefined : undefined,
-      designImagePath: first.kind === 'images' ? first.design!.relativePath : '',
-      screenshotPath: first.kind === 'images' ? first.screenshot!.relativePath : '',
+      figmaUrl: first.figmaUrl.trim() ? normUrl(first.figmaUrl, 'https') : undefined,
+      devUrl: first.devUrl.trim() ? normUrl(first.devUrl, 'http') : undefined,
+      designImagePath: first.design!.relativePath,
+      screenshotPath: first.screenshot!.relativePath,
       status: 'reviewing',
       createdAt: base
     })
     // 对比组按草稿顺序落库：createdAt 递增保证首组为所在域最早（工作台默认激活第一组）；
+    // 双图路径必写，采集来源链接有则随组写入（供画布重新采集与自动走查）；
     // 组名取自定义名，未填时首组沿用页面名、其余按序号命名，与工作台内建组口径一致
     await db.compareGroups.bulkAdd(
       groups.map((g, i) => ({
         id: genId(),
         pageId,
         name: g.name.trim() || (i === 0 ? pageName.trim() : t('groupNameN', { n: i + 1 })),
-        mode: g.kind === 'urls' ? ('auto' as const) : ('manual' as const),
-        ...(g.kind === 'urls'
-          ? { figmaUrl: normUrl(g.figmaUrl, 'https'), devUrl: normUrl(g.devUrl, 'http') }
-          : { designImagePath: g.design!.relativePath, screenshotPath: g.screenshot!.relativePath }),
+        designImagePath: g.design!.relativePath,
+        screenshotPath: g.screenshot!.relativePath,
+        ...(g.figmaUrl.trim() ? { figmaUrl: normUrl(g.figmaUrl, 'https') } : {}),
+        ...(g.devUrl.trim() ? { devUrl: normUrl(g.devUrl, 'http') } : {}),
         createdAt: base + i
       }))
     )
-    // 全部为链接组（未上传双图）：直达自动走查并自动发起，免二次点击「开始走查」
-    const autoWalk = groups.every((g) => g.kind === 'urls')
+    // 全部组均带双采集链接（图片来自自动采集）：直达自动走查并自动发起，免二次点击「开始走查」
+    const autoWalk = groups.every((g) => g.figmaUrl.trim() !== '' && g.devUrl.trim() !== '')
     navigate(`/project/${effectiveProjectId}/page/${pageId}${autoWalk ? '?view=auto&autostart=1' : ''}`)
   }
 
@@ -462,32 +488,47 @@ export default function NewWalkthrough() {
         {groups.map((g, i) => (
           <div className="group-draft" key={g.id}>
             <div className="group-draft-head">
-              {/* 组名内联可编辑：占位预览默认命名（首组跟随页面名），输入后提交自定义名 */}
-              <input
-                className="group-draft-name"
-                value={g.name}
-                onChange={(e) => updateGroup(g.id, { name: e.target.value })}
-                placeholder={i === 0 ? pageName.trim() || t('groupNameN', { n: 1 }) : t('groupNameN', { n: i + 1 })}
-                title={t('groupNameTip')}
-                maxLength={40}
-                spellCheck={false}
-              />
-              <div className="segmented">
+              {/* 组名双态：显示态（默认名次色预览 + 悬停铅笔）→ 点击进入编辑态（Enter/失焦确认、Esc 取消） */}
+              {nameEdit?.gid === g.id ? (
+                <input
+                  className="group-draft-name-edit"
+                  value={nameEdit.draft}
+                  autoFocus
+                  onFocus={(e) => e.currentTarget.select()}
+                  onChange={(e) => setNameEdit({ gid: g.id, draft: e.target.value })}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') commitNameEdit()
+                    else if (e.key === 'Escape') setNameEdit(null)
+                  }}
+                  onBlur={commitNameEdit}
+                  title={t('groupNameTip')}
+                  maxLength={40}
+                  spellCheck={false}
+                />
+              ) : (
                 <button
                   type="button"
-                  className={`segment-item${g.kind === 'images' ? ' active' : ''}`}
-                  onClick={() => updateGroup(g.id, { kind: 'images' })}
+                  className={`group-draft-name${g.name ? '' : ' is-default'}`}
+                  title={t('groupNameTip')}
+                  onClick={() => setNameEdit({ gid: g.id, draft: g.name })}
                 >
-                  {t('kindImages')}
+                  <span className="gdn-text">{g.name || defaultGroupName(i)}</span>
+                  <svg
+                    className="gdn-pencil"
+                    width="12"
+                    height="12"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden
+                  >
+                    <path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z" />
+                  </svg>
                 </button>
-                <button
-                  type="button"
-                  className={`segment-item${g.kind === 'urls' ? ' active' : ''}`}
-                  onClick={() => updateGroup(g.id, { kind: 'urls' })}
-                >
-                  {t('kindUrls')}
-                </button>
-              </div>
+              )}
               {groups.length > 1 && (
                 <button
                   type="button"
@@ -500,25 +541,7 @@ export default function NewWalkthrough() {
               )}
             </div>
 
-            {g.kind === 'urls' ? (
-              <>
-                <label className="field-label">{t('figmaLabel')}</label>
-                <input
-                  className="input"
-                  placeholder={t('figmaPlaceholder')}
-                  value={g.figmaUrl}
-                  onChange={(e) => updateGroup(g.id, { figmaUrl: e.target.value })}
-                />
-                <label className="field-label">{t('devUrlLabel')}</label>
-                <input
-                  className="input"
-                  placeholder={t('devUrlPlaceholder')}
-                  value={g.devUrl}
-                  onChange={(e) => updateGroup(g.id, { devUrl: e.target.value })}
-                />
-              </>
-            ) : (
-              <div className="upload-row">
+            <div className="upload-row">
                 <div
                   className={`upload-box${dragTarget === `${g.id}#design` ? ' dragover' : ''}`}
                   tabIndex={0}
@@ -538,12 +561,12 @@ export default function NewWalkthrough() {
                     <button className="btn-primary" onClick={() => pickImage(g.id, 'design')}>
                       {t('chooseImage')}
                     </button>
-                    {/* 组内 Figma 链接（「输入 URL」页填写）可直接自动采集设计稿 */}
+                    {/* Figma 自动采集：弹窗输入画板链接，确认后即时采集并回填设计稿 */}
                     <button
                       className="btn-secondary"
-                      disabled={!g.figmaUrl.trim() || !!capturing}
-                      title={g.figmaUrl.trim() ? undefined : t('captureNeedFigmaUrl')}
-                      onClick={() => void captureDesign(g.id)}
+                      disabled={!!capturing}
+                      title={g.figmaUrl.trim() || undefined}
+                      onClick={() => setLinkModal({ gid: g.id, kind: 'figma' })}
                     >
                       {capturing?.gid === g.id && capturing.kind === 'figma' ? t('capturing') : t('captureFromFigma')}
                     </button>
@@ -583,12 +606,19 @@ export default function NewWalkthrough() {
                     <button className="btn-primary" onClick={() => pickImage(g.id, 'screenshot')}>
                       {t('chooseImage')}
                     </button>
-                    {/* 组内开发 URL（「输入 URL」页填写）可一键采集开发截图（与自动走查同一采集管线） */}
+                    {/* 开发 URL 采集：弹窗输入页面链接，确认后走与自动走查同一采集管线；
+                        需先有设计稿（视口对齐/长图基准），缺失时提示先采集设计稿 */}
                     <button
                       className="btn-secondary"
-                      disabled={!g.devUrl.trim() || !!capturing}
-                      title={g.devUrl.trim() ? undefined : t('captureNeedDevUrl')}
-                      onClick={() => void captureDevShot(g.id)}
+                      disabled={!!capturing}
+                      title={g.devUrl.trim() || undefined}
+                      onClick={() => {
+                        if (!g.design) {
+                          showToast(t('devNeedDesignFirst'))
+                          return
+                        }
+                        setLinkModal({ gid: g.id, kind: 'dev' })
+                      }}
                     >
                       {capturing?.gid === g.id && capturing.kind === 'dev' ? t('capturing') : t('captureFromDev')}
                     </button>
@@ -610,16 +640,11 @@ export default function NewWalkthrough() {
                   )}
                 </div>
               </div>
-            )}
-          </div>
+            </div>
         ))}
-        {/* 追加一组：默认沿用上一组的类型（连填链接组时免反复切换） */}
+        {/* 追加一组：空白双槽位草稿 */}
         <div>
-          <button
-            type="button"
-            className="btn-text"
-            onClick={() => setGroups((gs) => [...gs, newGroupDraft(gs[gs.length - 1]?.kind ?? 'images')])}
-          >
+          <button type="button" className="btn-text" onClick={() => setGroups((gs) => [...gs, newGroupDraft()])}>
             ＋ {t('addGroupDraft')}
           </button>
         </div>
@@ -641,6 +666,24 @@ export default function NewWalkthrough() {
       )}
       {creatingFolder && effectiveProjectId && (
         <FolderModal projectId={effectiveProjectId} parentId={createParentId} onDone={afterFolderCreated} onCancel={() => setCreatingFolder(false)} />
+      )}
+
+      {/* 链接输入弹窗：Figma 自动采集 / 开发 URL 采集共用，确认后立即采集回填槽位 */}
+      {linkModal && (
+        <LinkInputModal
+          title={linkModal.kind === 'figma' ? t('linkFigmaTitle') : t('linkDevTitle')}
+          desc={linkModal.kind === 'figma' ? t('linkFigmaDesc') : t('linkDevDesc')}
+          placeholder={linkModal.kind === 'figma' ? t('linkFigmaPlaceholder') : t('linkDevPlaceholder')}
+          scheme={linkModal.kind === 'figma' ? 'https' : 'http'}
+          initialValue={(() => {
+            const g = groups.find((x) => x.id === linkModal.gid)
+            return (linkModal.kind === 'figma' ? g?.figmaUrl : g?.devUrl) ?? ''
+          })()}
+          confirmText={t('linkConfirm')}
+          cancelText={t('cancel')}
+          onConfirm={confirmLink}
+          onCancel={() => setLinkModal(null)}
+        />
       )}
 
       {/* 隐藏采集画板：开发 URL 自动采集用。容器与 webview 元素按 devViewport × stageScale 摆放

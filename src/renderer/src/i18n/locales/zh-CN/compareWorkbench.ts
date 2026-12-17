@@ -2,7 +2,7 @@
 export default {
   /** 视图模式 */
   viewSideBySide: '并排',
-  viewOnion: '叠加（洋葱皮）',
+  viewOnion: '叠加',
   viewSlider: '滑块',
   viewBlink: '差异闪烁',
   /** 标注工具 */
@@ -56,20 +56,31 @@ export default {
   /** 新增对比组弹窗 */
   groupCreateTitle: '新增对比组',
   groupCreateDesc: '一组 = 1 张设计稿（UI 稿）+ 1 张开发截图（页面快照）；组间标注与 AI 走查结果互相隔离。',
-  groupCreateUnifiedDesc: '选择来源：上传双图直接标注对比，或输入 Figma 与开发页面链接，创建后自动采集双图。组间标注与走查结果互相隔离。',
-  srcUpload: '上传图片',
-  srcUrl: '输入 URL',
+  groupCreateUnifiedDesc: '每组 = 1 张设计稿 + 1 张开发截图：可上传图片，或点「采集」输入链接即时采集回填。组间标注与走查结果互相隔离。',
   groupNameLabel: '组名',
   groupNamePlaceholder: '例如：登录页、首页弹窗、个人中心',
   groupPlatformLabel: '端类型',
-  groupDesignLabel: '设计稿（UI 稿）',
-  groupShotLabel: '开发截图（页面快照）',
+  groupDesignLabel: '① 设计稿（Figma 导出 PNG）',
+  groupShotLabel: '② 开发截图（支持长图）',
   groupChooseImage: '选择图片',
-  groupChangeImage: '替换图片',
+  /** 组创建/修改图片弹窗：图片位「采集」按钮与链接输入小弹窗 */
+  gcCapFigma: 'Figma 采集',
+  gcCapDev: '开发页采集',
+  gcCapturing: '采集中…',
+  /** 开发页采集前置校验：需先有设计稿（视口对齐/长图基准） */
+  capNeedDesignFirst: '请先采集或上传设计稿，再采集开发页截图',
+  linkFigmaTitle: '输入 Figma 画板链接',
+  linkFigmaDesc: '确认后自动截取画板并回填设计稿',
+  linkFigmaPlaceholder: '粘贴 Figma 画板（Frame）链接',
+  linkDevTitle: '输入开发页面链接',
+  linkDevDesc: '确认后按自动走查同款管线采集页面截图',
+  linkDevPlaceholder: '粘贴开发页面 URL',
+  linkConfirm: '采集',
   /** 新增对比组弹窗：图片位支持拖拽/粘贴上传 */
-  groupUploadHint: '支持拖拽图片到此处，或点选后 ⌘/Ctrl+V 粘贴',
+  groupUploadHint: '支持拖拽图片到此处，或点击后 ⌘V / Ctrl+V 粘贴剪贴板图片',
   groupPasteFailed: '图片保存失败，仅支持 PNG / JPG / WebP',
-  /** 图片位右上角移除按钮 */
+  /** 图片位已上传标记与右上角移除按钮 */
+  groupUploaded: '已上传',
   groupRemoveImage: '移除图片',
   /** 组标签右键菜单 */
   ctxMenuRename: '重命名',
@@ -93,21 +104,10 @@ export default {
   groupCreating: '创建中...',
   groupCreateBtn: '创建对比组',
   groupCreatedToast: '对比组「{{name}}」已创建',
-  /** 新增对比组弹窗：URL 建组后弹窗内自动采集双图 */
-  capStageDesc: '正在采集设计稿与开发页截图，完成后自动进入对比组；任一失败可重试或跳过。',
-  capDesignItem: '设计稿截图',
-  capShotItem: '开发页截图',
-  capStPending: '等待中',
-  capStRunning: '采集中',
-  capStDone: '已完成',
-  capStFailed: '失败',
-  capStSkipped: '已跳过',
+  /** 采集失败提示与重试 */
   capRetry: '重试',
-  capSkip: '跳过',
-  capSkipAll: '跳过并创建',
   capNeedPat: '未配置 Figma PAT，请在「设置 → MCP 管理」中配置后重试',
   capDesignFail: '设计稿采集失败',
-  capSkippedToast: '对比组已创建，图片可稍后在画布中重新采集',
   devUrlInvalid: '开发页链接无效，请检查后重试',
   /** 页面已被删除时的工作台空态 */
   pageGone: '页面不存在或已删除',
@@ -133,6 +133,9 @@ export default {
   divider: '分割线',
   showDividerLabel: '显示分界线',
   zoom: '缩放',
+  // 缩放步进器（− / 百分比 / ＋，步进 10%）
+  zoomIn: '放大',
+  zoomOut: '缩小',
   // 页面内全屏标注按钮（工具行右对齐图标按钮，仅切换页内布局，非系统全屏）
   fsAnnotate: '页面内全屏标注',
   fsAnnotateExit: '退出全屏标注',

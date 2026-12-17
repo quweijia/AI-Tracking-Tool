@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next'
 import { db, genId, recordVisit, touchPage, deleteIssuesCascade, softDeletePages, softDeleteGroups, ensurePageGroups, CATEGORY_UNSET, Issue, IssueAttachment, Category, Severity, TargetImage, AnnotationShape, CompareGroup, PLATFORM_LABELS, aiAnnotationsToIssues, isRegion, type WalkthroughPage, type Project, type Folder } from '../db'
 import AnnotationCanvas, { NormalizedRect } from '../components/AnnotationCanvas'
 import GroupWalkEngine, { PickElementIcon, type GroupWalkEngineHandle } from '../components/GroupWalkEngine'
+import LinkInputModal from '../components/LinkInputModal'
 import EditPageModal from '../components/EditPageModal'
 import BindSpecModal from '../components/BindSpecModal'
 import IssueEditorModal from '../components/IssueEditorModal'
@@ -1634,6 +1635,13 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
               </a>
             )}
           </div>
+          {/* 新增对比组：置于端标签 / Figma 设计稿标签下方（从对比组管理栏移入横幅） */}
+          <div className="detail-meta-sub">
+            <button type="button" className="group-add" title={t('addGroupTip')} onClick={onOpenAddGroup}>
+              <PlusIcon />
+              {t('addGroup')}
+            </button>
+          </div>
         </div>
         <div className="detail-actions">
           <button
@@ -1693,15 +1701,14 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
       </div>
       )}
 
-      {/* 对比组管理栏：页面内多组对比——左侧标签页内切换组别（不改路由，仅 2 组及以上显示标签），
-          右侧新增 / 重命名 / 删除当前组；标注、AI 结果、视图状态均按组隔离 */}
-      {!isAnnotateFullscreen && (
+      {/* 对比组管理栏：页面内多组对比——标签页内切换组别（不改路由，2 组及以上显示）；
+          「新增对比组」已移入顶部横幅（端标签 / Figma 设计稿标签下方），标注、AI 结果、视图状态均按组隔离 */}
+      {!isAnnotateFullscreen && groups.length > 1 && (
         <div className="group-bar">
-          {/* 组标题标签仅 2 组及以上显示（单组时页名即组名，无需重复）；「新增对比组」内联在标签区尾部；
+          {/* 组标题标签仅 2 组及以上显示（单组时页名即组名，无需重复）；
               重命名 / 修改图片 / 删除收进标签右键菜单，不再展示独立按钮 */}
           <div className="group-bar-tabs">
-            {groups.length > 1 &&
-              groups.map((g) => (
+            {groups.map((g) => (
                 <button
                   key={g.id}
                   type="button"
@@ -1718,16 +1725,6 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
                   {g.name}
                 </button>
               ))}
-            {/* 新增对比组：弹窗内双图 / Figma+开发链接二选一 */}
-            <button
-              type="button"
-              className="group-add"
-              title={t('addGroupTip')}
-              onClick={onOpenAddGroup}
-            >
-              <PlusIcon />
-              {t('addGroup')}
-            </button>
           </div>
         </div>
       )}
@@ -1831,6 +1828,9 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
       )}
 
       <div className="workbench-header">
+        {/* 走查消息槽：采集/登录/完成等通知由 GroupWalkEngine 经 Portal 渲染到此处；
+            置于工具行之外、头部行最左侧展示（常驻占位，无消息时不可见） */}
+        <div id="walk-msg-slot" className="walk-msg-slot" />
         {/* 全屏标注模式：头部左侧 = 返回项目按钮 + 当前页面标题；点击返回属明确退出，清除全屏记录避免返回时误恢复 */}
         {isAnnotateFullscreen && (
           <div className="fs-head-left">
@@ -1884,18 +1884,37 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
                   </label>
                 </>
               )}
-              <label className="inline-label zoom-label">
+              <div className="inline-label zoom-label">
                 {t('zoom')}
-                <input
-                  type="range"
-                  min={0.25}
-                  max={3}
-                  step={0.05}
-                  value={zoom}
-                  onChange={(e) => setZoom(Number(e.target.value))}
-                />
-                {Math.round(zoom * 100)}%
-              </label>
+                <div className="zoom-stepper">
+                  <button
+                    type="button"
+                    className="zoom-step-btn"
+                    aria-label={t('zoomOut')}
+                    title={t('zoomOut')}
+                    disabled={zoom <= 0.25}
+                    onClick={() => setZoom((z) => Math.max(0.25, Math.round((z - 0.1) * 100) / 100))}
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden>
+                      <path d="M5 12h14" />
+                    </svg>
+                  </button>
+                  <span className="zoom-step-val">{Math.round(zoom * 100)}%</span>
+                  <button
+                    type="button"
+                    className="zoom-step-btn"
+                    aria-label={t('zoomIn')}
+                    title={t('zoomIn')}
+                    disabled={zoom >= 3}
+                    onClick={() => setZoom((z) => Math.min(3, Math.round((z + 0.1) * 100) / 100))}
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden>
+                      <path d="M12 5v14" />
+                      <path d="M5 12h14" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
               <div className="segmented">
                 {VIEW_MODES.map((m) => (
                   <button
@@ -1913,8 +1932,6 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
             /* AI 识别进行中提示：与引擎消息槽同一行显示 */
             <span className="walk-running-hint">{t('aiTaskRunning', { ns: 'autoWalkPanel' })}</span>
           )}
-          {/* 走查消息槽：采集/登录/完成等通知由 GroupWalkEngine 经 Portal 渲染到此处（常驻占位） */}
-          <div id="walk-msg-slot" className="walk-msg-slot" />
           {/* 全屏标注模式：横幅右上操作以图标按钮形式并入工具行（Segmented 与全屏按钮之间），行为与横幅内一致 */}
           {isAnnotateFullscreen && (
             <>
@@ -2729,21 +2746,36 @@ function useImageSlots() {
   }
 }
 
-/** ===== 对比组弹窗共用：单个图片槽位画板（预览 + 右上角移除 + 画板内选择/替换按钮 + 拖拽/粘贴） ===== */
+/** ===== 对比组弹窗共用：单个图片槽位（与新建页上传框同构 .upload-box：标题 + 选择/采集按钮横排 + 粘贴提示 + 已传预览） ===== */
 function GroupImageCell({
   slots,
   target,
-  label
+  label,
+  capture
 }: {
   slots: ReturnType<typeof useImageSlots>
   target: 'design' | 'screenshot'
   label: string
+  /** 槽位采集入口（可选）：如「Figma 自动采集 / 开发 URL 采集」，点击弹链接输入弹窗确认后采集；
+   *  locked=前置条件未满足（视觉弱化但可点击，由 onClick 给提示） */
+  capture?: { label: string; busy?: boolean; locked?: boolean; title?: string; onClick: () => void }
 }) {
   const { t } = useTranslation('compareWorkbench')
   const img = target === 'design' ? slots.design : slots.screenshot
+  const capBtn = capture && (
+    <button
+      type="button"
+      className={`btn-secondary${capture.locked ? ' is-locked' : ''}`}
+      disabled={capture.busy}
+      title={capture.title}
+      onClick={capture.onClick}
+    >
+      {capture.label}
+    </button>
+  )
   return (
     <div
-      className={`gc-img-cell${slots.dragTarget === target ? ' dragover' : ''}`}
+      className={`upload-box${slots.dragTarget === target ? ' dragover' : ''}`}
       tabIndex={0}
       onPaste={(e) => slots.handleCellPaste(e, target)}
       onDragOver={(e) => {
@@ -2756,45 +2788,35 @@ function GroupImageCell({
       }}
       onDrop={(e) => slots.handleCellDrop(e, target)}
     >
-      <div className="gc-img-preview">
-        {img ? (
-          <>
-            <img src={img.dataUrl} alt={label} draggable={false} />
-            {/* 右上角移除：清空该上传位恢复空态 */}
-            <button
-              type="button"
-              className="gc-img-remove"
-              title={t('groupRemoveImage')}
-              aria-label={t('groupRemoveImage')}
-              onClick={() => slots.removeImage(target)}
-            >
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden>
-                <path d="M18 6 6 18M6 6l12 12" />
-              </svg>
-            </button>
-            {/* 替换图片：嵌入画板底部居中 */}
-            <button type="button" className="btn-secondary gc-img-replace" onClick={() => void slots.pickImage(target)}>
-              {t('groupChangeImage')}
-            </button>
-          </>
-        ) : (
-          <span className="gc-img-empty">
-            {label}
-            <em className="gc-img-hint">{t('groupUploadHint')}</em>
-            <button type="button" className="btn-secondary" onClick={() => void slots.pickImage(target)}>
-              {t('groupChooseImage')}
-            </button>
-          </span>
-        )}
+      <p className="field-label">{label}</p>
+      <div className="upload-actions">
+        <button type="button" className="btn-primary" onClick={() => void slots.pickImage(target)}>
+          {t('groupChooseImage')}
+        </button>
+        {capBtn}
       </div>
+      <span className="upload-hint">{t('groupUploadHint')}</span>
+      {img && (
+        <div className="image-preview">
+          <img src={img.dataUrl} alt={label} draggable={false} />
+          <span className="ok-label">{t('groupUploaded')}</span>
+          {/* 右上角移除：清空该上传位恢复空态 */}
+          <button
+            type="button"
+            className="preview-del"
+            title={t('groupRemoveImage')}
+            aria-label={t('groupRemoveImage')}
+            onClick={() => slots.removeImage(target)}
+          >
+            ×
+          </button>
+        </div>
+      )}
     </div>
   )
 }
 
-/** 弹窗内单张截图的采集状态：pending 等待 → running 采集 → done / skipped / failed */
-type CapState = 'pending' | 'running' | 'done' | 'skipped' | 'failed'
-
-/** ===== 新增对比组弹窗：Segmented 选「上传图片 / 输入 URL」；URL 建组后弹窗内自动采集双图 ===== */
+/** ===== 新增对比组弹窗：组名 + 双图槽位（选择图片或链接采集），与新建页组卡片交互一致 ===== */
 function CreateCompareGroupModal({
   pageId,
   defaultName,
@@ -2808,376 +2830,254 @@ function CreateCompareGroupModal({
 }) {
   const { t } = useTranslation('compareWorkbench')
   const slots = useImageSlots()
-  const [source, setSource] = useState<'upload' | 'url'>('upload')
-  const [stage, setStage] = useState<'form' | 'capture'>('form')
   const [name, setName] = useState(defaultName)
+  const [creating, setCreating] = useState(false)
+  /** 已确认的采集来源链接（创建时随组落库，供画布重新采集与自动走查） */
   const [figmaUrl, setFigmaUrl] = useState('')
   const [devUrl, setDevUrl] = useState('')
-  const [creating, setCreating] = useState(false)
-
-  // ===== URL 采集阶段状态（stage==='capture'）=====
-  const [designCap, setDesignCap] = useState<CapState>('pending')
-  const [shotCap, setShotCap] = useState<CapState>('pending')
-  const [designThumb, setDesignThumb] = useState('')
-  const [shotThumb, setShotThumb] = useState('')
+  /** 链接输入弹窗目标：figma=设计稿 / dev=开发截图 */
+  const [linkModal, setLinkModal] = useState<'figma' | 'dev' | null>(null)
+  /** 进行中的采集目标（按钮回显「采集中…」，双采集互斥） */
+  const [capBusy, setCapBusy] = useState<'figma' | 'dev' | null>(null)
   const [capErr, setCapErr] = useState('')
-  const [vpWidth, setVpWidth] = useState(1440)
-  const [frameHeight, setFrameHeight] = useState<number | undefined>(undefined)
-  const createdIdRef = useRef<string | null>(null)
-  const designRelRef = useRef<string | null>(null)
-  const shotRelRef = useRef<string | null>(null)
-  const designSkipRef = useRef(false)
-  const shotSkipRef = useRef(false)
-  const finishedRef = useRef(false)
+  /** Figma 画板尺寸：设计稿采集时记录，开发采集对齐视口宽与整页基准高 */
+  const frameSizeRef = useRef<{ width: number; height: number } | null>(null)
+  /** 开发页采集器挂载 URL + 重挂载计数（同链接重采经 key 强制重新采集） */
+  const [devCapUrl, setDevCapUrl] = useState('')
+  const [devCapNonce, setDevCapNonce] = useState(0)
+  const [devVp, setDevVp] = useState<{ width: number; height?: number }>({ width: 1440 })
   const capturerRef = useRef<DevShotCapturerHandle | null>(null)
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      // 采集阶段禁用 ESC：避免误触中断落库流程（用「跳过并创建」显式退出）
-      if (stage === 'capture') return
+      // 链接弹窗打开 / 创建或采集中禁用 ESC：避免误触中断输入或采集
+      if (linkModal || creating || capBusy) return
       if (e.key === 'Escape') onCancel()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [onCancel, stage])
+  }, [onCancel, linkModal, creating, capBusy])
 
-  /** 设计稿截图采集：Figma 拉图 → 落盘 → 缩略图 + done；失败置 failed（可重试/跳过） */
-  const runDesignCapture = (): void => {
-    const fig = figmaUrl.trim()
-    if (!fig) return
-    setDesignCap('running')
+  /** Figma 自动采集：预读画板尺寸（校验链接 + 记录视口基准）→ 拉图落盘 → 回填设计稿槽位 */
+  const captureDesign = (url: string): void => {
+    if (capBusy) return
+    setCapBusy('figma')
     setCapErr('')
     void (async () => {
       try {
-        const dataUrl = await fetchDesignShot(fig)
+        const size = await fetchFrameSize(url)
+        if (size?.width) frameSizeRef.current = { width: size.width, height: size.height ?? 0 }
+        const dataUrl = await fetchDesignShot(url)
         const rel = await window.electronAPI.saveDataUrl(dataUrl)
-        designRelRef.current = rel
-        setDesignThumb(dataUrl)
-        setDesignCap('done')
+        slots.setDesign({ relativePath: rel, dataUrl })
+        slots.setErr('')
       } catch (e) {
-        setDesignCap('failed')
         setCapErr(e instanceof Error ? e.message : String(e))
+      } finally {
+        setCapBusy(null)
       }
     })()
   }
 
-  /** 开发页采集成功：落盘 + 缩略图 + done（已跳过则忽略迟到的回传） */
+  /** 链接弹窗确认（Figma）：记录来源链接并立即采集 */
+  const confirmFigmaLink = (url: string): void => {
+    setLinkModal(null)
+    setFigmaUrl(url)
+    captureDesign(url)
+  }
+
+  /** 链接弹窗确认（开发页）：记录来源链接，视口对齐画板尺寸（缺省轻量读 Figma / 1440）后挂载采集器 */
+  const confirmDevLink = (url: string): void => {
+    setLinkModal(null)
+    setDevUrl(url)
+    setCapBusy('dev')
+    setCapErr('')
+    void (async () => {
+      let width = frameSizeRef.current?.width || 1440
+      let height = frameSizeRef.current?.height || undefined
+      if (!frameSizeRef.current && figmaUrl.trim()) {
+        try {
+          const size = await fetchFrameSize(figmaUrl.trim())
+          if (size?.width) {
+            width = size.width
+            height = size.height || undefined
+          }
+        } catch {
+          // 画板尺寸读取失败时按缺省视口采集
+        }
+      }
+      setDevVp({ width, height })
+      setDevCapUrl(resolveDevUrl(url) ?? url)
+      setDevCapNonce((n) => n + 1)
+    })()
+  }
+
+  /** 开发页采集成功：落盘并回填开发截图槽位（采集器随后随槽位有图而收起） */
   const handleShotCaptured = (result: DevCaptureResult): void => {
-    if (shotSkipRef.current) return
     void (async () => {
       try {
         const rel = await window.electronAPI.saveDataUrl(result.dataUrl)
-        shotRelRef.current = rel
-        setShotThumb(result.dataUrl)
-        setShotCap('done')
+        slots.setScreenshot({ relativePath: rel, dataUrl: result.dataUrl })
+        slots.setErr('')
+        setCapErr('')
       } catch (e) {
-        setShotCap('failed')
         setCapErr(e instanceof Error ? e.message : String(e))
+      } finally {
+        setCapBusy(null)
       }
     })()
   }
 
-  /** 开发页采集失败：置 failed + 错误信息（已跳过则忽略） */
+  /** 开发页采集失败：展示错误并保留采集器（可重试） */
   const handleShotFailed = (message: string): void => {
-    if (shotSkipRef.current) return
-    setShotCap('failed')
     setCapErr(message)
+    setCapBusy(null)
   }
 
-  const retryDesign = (): void => void runDesignCapture()
+  /** 开发页重试：强制重挂载采集器重新采集（保持采集互斥占用，完成/失败后释放） */
   const retryShot = (): void => {
-    setShotCap('running')
     setCapErr('')
-    capturerRef.current?.retry()
+    setCapBusy('dev')
+    setDevCapNonce((n) => n + 1)
   }
 
-  /** 跳过单项：标记后进入 skipped 态（开发页同时卸载采集器，迟到回传经 skipRef 丢弃） */
-  const skipDesign = (): void => {
-    designSkipRef.current = true
-    setDesignCap('skipped')
-  }
-  const skipShot = (): void => {
-    shotSkipRef.current = true
-    setShotCap('skipped')
-  }
-  const skipAll = (): void => {
-    if (designCap === 'pending' || designCap === 'running' || designCap === 'failed') skipDesign()
-    if (shotCap === 'pending' || shotCap === 'running' || shotCap === 'failed') skipShot()
-  }
-
-  // 双图均定稿（done/skipped）→ 短暂停留后落库组图并关弹窗进画布
-  const settled =
-    (designCap === 'done' || designCap === 'skipped') && (shotCap === 'done' || shotCap === 'skipped')
-  useEffect(() => {
-    if (stage !== 'capture' || !settled || finishedRef.current) return
-    finishedRef.current = true
-    const timer = window.setTimeout(() => {
-      void (async () => {
-        const id = createdIdRef.current
-        if (id) {
-          const patch: Partial<CompareGroup> = {}
-          if (designRelRef.current) patch.designImagePath = designRelRef.current
-          if (shotRelRef.current) patch.screenshotPath = shotRelRef.current
-          if (patch.designImagePath || patch.screenshotPath) await db.compareGroups.update(id, patch)
-        }
-        const complete = !!designRelRef.current && !!shotRelRef.current
-        if (complete) {
-          showToast(t('groupCreatedToast', { name: name.trim() }), { tone: 'success' })
-        } else {
-          showToast(t('capSkippedToast'))
-        }
-        if (id) onCreated(id)
-      })()
-    }, 500)
-    return () => window.clearTimeout(timer)
-  }, [stage, settled, t, name, onCreated])
-
+  /** 创建：双图槽位必填（上传或采集落盘均可）；来源链接有则随组落库（供画布重新采集与自动走查） */
   const create = async () => {
     const trimmed = name.trim()
-    const fig = figmaUrl.trim()
-    const dev = devUrl.trim()
     if (!trimmed) {
       slots.setErr(t('groupNeedName'))
       return
     }
-    // 上传图片：双图必填，直接落库建组
-    if (source === 'upload') {
-      if (!slots.design || !slots.screenshot) {
-        slots.setErr(t('groupNeedImages'))
-        return
-      }
-      setCreating(true)
-      try {
-        const id = genId()
-        await db.compareGroups.add({
-          id,
-          pageId,
-          name: trimmed,
-          designImagePath: slots.design.relativePath,
-          screenshotPath: slots.screenshot.relativePath,
-          createdAt: Date.now()
-        })
-        showToast(t('groupCreatedToast', { name: trimmed }), { tone: 'success' })
-        onCreated(id)
-      } catch (e) {
-        slots.setErr(String(e))
-        setCreating(false)
-      }
-      return
-    }
-    // 输入 URL：双链接必填 → 先建组（无图）→ 进入采集阶段自动拉双图
-    if (!fig) {
-      slots.setErr(t('autoNeedFigma'))
-      return
-    }
-    if (!dev) {
-      slots.setErr(t('autoNeedDev'))
-      return
-    }
-    const resolvedDev = resolveDevUrl(dev)
-    if (!resolvedDev) {
-      slots.setErr(t('devUrlInvalid'))
+    if (!slots.design || !slots.screenshot) {
+      slots.setErr(t('groupNeedImages'))
       return
     }
     setCreating(true)
     try {
       const id = genId()
-      createdIdRef.current = id
+      const fig = figmaUrl.trim()
+      const dev = devUrl.trim()
       await db.compareGroups.add({
         id,
         pageId,
         name: trimmed,
-        figmaUrl: fig,
-        devUrl: resolvedDev,
+        designImagePath: slots.design.relativePath,
+        screenshotPath: slots.screenshot.relativePath,
+        ...(fig ? { figmaUrl: fig } : {}),
+        ...(dev ? { devUrl: resolveDevUrl(dev) ?? dev } : {}),
         createdAt: Date.now()
       })
-      // 先读 Figma 画板尺寸定采集视口（避免 DevBrowser 视口中途变更），再进入采集阶段并行拉双图
-      const size = await fetchFrameSize(fig)
-      if (size?.width) setVpWidth(size.width)
-      if (size?.height) setFrameHeight(size.height)
-      setStage('capture')
-      setCreating(false)
-      runDesignCapture()
-      setShotCap('running')
+      showToast(t('groupCreatedToast', { name: trimmed }), { tone: 'success' })
+      onCreated(id)
     } catch (e) {
       slots.setErr(String(e))
       setCreating(false)
     }
   }
 
-  /** 采集条目状态文案（字面量分支，避免动态 key） */
-  const capLabel = (s: CapState): string =>
-    s === 'pending'
-      ? t('capStPending')
-      : s === 'running'
-        ? t('capStRunning')
-        : s === 'done'
-          ? t('capStDone')
-          : s === 'failed'
-            ? t('capStFailed')
-            : t('capStSkipped')
-
   return (
-    <div className="modal-mask" onClick={() => stage !== 'capture' && !creating && onCancel()}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+    <div className="modal-mask" onClick={() => !linkModal && !creating && !capBusy && onCancel()}>
+      <div className="modal group-slots-modal" onClick={(e) => e.stopPropagation()}>
         <h3>{t('groupCreateTitle')}</h3>
-        {stage === 'form' ? (
-          <>
-            <p className="settings-desc">{t('groupCreateUnifiedDesc')}</p>
-            <div className="segmented group-src-seg">
-              <button
-                type="button"
-                className={`segment-item${source === 'upload' ? ' active' : ''}`}
-                onClick={() => {
-                  setSource('upload')
-                  slots.setErr('')
-                }}
-              >
-                {t('srcUpload')}
-              </button>
-              <button
-                type="button"
-                className={`segment-item${source === 'url' ? ' active' : ''}`}
-                onClick={() => {
-                  setSource('url')
-                  slots.setErr('')
-                }}
-              >
-                {t('srcUrl')}
-              </button>
-            </div>
-            <div className="field-row" style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
-              <label className="field-label" style={{ minWidth: 70 }}>
-                {t('groupNameLabel')}
-              </label>
-              <input
-                className="input"
-                value={name}
-                autoFocus
-                maxLength={60}
-                onChange={(e) => {
-                  setName(e.target.value)
-                  slots.setErr('')
-                }}
-                placeholder={t('groupNamePlaceholder')}
-              />
-            </div>
-            {source === 'upload' ? (
-              <div className="field-row" style={{ display: 'flex', gap: 12, marginBottom: 12 }}>
-                <GroupImageCell slots={slots} target="design" label={t('groupDesignLabel')} />
-                <GroupImageCell slots={slots} target="screenshot" label={t('groupShotLabel')} />
-              </div>
-            ) : (
-              <>
-                <div className="field-row" style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
-                  <label className="field-label" style={{ minWidth: 70 }}>
-                    {t('autoFigmaLabel')}
-                  </label>
-                  <input
-                    className="input"
-                    value={figmaUrl}
-                    autoFocus
-                    onChange={(e) => {
-                      setFigmaUrl(e.target.value)
-                      slots.setErr('')
-                    }}
-                    placeholder={t('autoFigmaPlaceholder')}
-                  />
-                </div>
-                <div className="field-row" style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
-                  <label className="field-label" style={{ minWidth: 70 }}>
-                    {t('autoDevLabel')}
-                  </label>
-                  <input
-                    className="input"
-                    value={devUrl}
-                    onChange={(e) => {
-                      setDevUrl(e.target.value)
-                      slots.setErr('')
-                    }}
-                    placeholder={t('autoDevPlaceholder')}
-                  />
-                </div>
-              </>
-            )}
-            {slots.err && <p className="gc-error">{slots.err}</p>}
-            <div className="modal-actions">
-              <span className="modal-spacer" />
-              <button type="button" className="btn-secondary" onClick={onCancel} disabled={creating}>
-                {tr('cancel', 'common')}
-              </button>
-              <button type="button" className="btn-primary" onClick={() => void create()} disabled={creating}>
-                {creating ? t('groupCreating') : t('groupCreateBtn')}
-              </button>
-            </div>
-          </>
-        ) : (
-          <div className="gc-capture">
-            <p className="settings-desc">{t('capStageDesc')}</p>
-            <div className="gc-cap-row">
-              <span className="gc-cap-label">{t('capDesignItem')}</span>
-              <span className={`gc-cap-state st-${designCap}`}>{capLabel(designCap)}</span>
-              {designThumb ? (
-                <img className="gc-cap-thumb" src={designThumb} alt={t('capDesignItem')} draggable={false} />
-              ) : (
-                <span className="gc-cap-thumb gc-cap-thumb-empty" />
-              )}
-              <span className="gc-cap-act">
-                {designCap === 'failed' && (
-                  <button type="button" className="btn-bare" onClick={retryDesign}>
-                    {t('capRetry')}
-                  </button>
-                )}
-                {(designCap === 'pending' || designCap === 'running' || designCap === 'failed') && (
-                  <button type="button" className="btn-bare" onClick={skipDesign}>
-                    {t('capSkip')}
-                  </button>
-                )}
-              </span>
-            </div>
-            <div className="gc-cap-row">
-              <span className="gc-cap-label">{t('capShotItem')}</span>
-              <span className={`gc-cap-state st-${shotCap}`}>{capLabel(shotCap)}</span>
-              {shotThumb ? (
-                <img className="gc-cap-thumb" src={shotThumb} alt={t('capShotItem')} draggable={false} />
-              ) : (
-                <span className="gc-cap-thumb gc-cap-thumb-empty" />
-              )}
-              <span className="gc-cap-act">
-                {shotCap === 'failed' && (
-                  <button type="button" className="btn-bare" onClick={retryShot}>
-                    {t('capRetry')}
-                  </button>
-                )}
-                {(shotCap === 'pending' || shotCap === 'running' || shotCap === 'failed') && (
-                  <button type="button" className="btn-bare" onClick={skipShot}>
-                    {t('capSkip')}
-                  </button>
-                )}
-              </span>
-            </div>
-            {(shotCap === 'pending' || shotCap === 'running' || shotCap === 'failed') && (
-              <div className="gc-preview">
-                <DevShotCapturer
-                  ref={capturerRef}
-                  devUrl={devUrl}
-                  viewportWidth={vpWidth}
-                  designHeight={frameHeight}
-                  onCaptured={handleShotCaptured}
-                  onFail={handleShotFailed}
-                />
-              </div>
-            )}
-            {capErr && <p className="gc-error">{capErr}</p>}
-            <div className="modal-actions">
-              <span className="modal-spacer" />
-              <button type="button" className="btn-secondary" onClick={skipAll} disabled={settled}>
-                {t('capSkipAll')}
-              </button>
-            </div>
+        <p className="settings-desc">{t('groupCreateUnifiedDesc')}</p>
+        <div className="field-row" style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
+          <label className="field-label" style={{ minWidth: 70 }}>
+            {t('groupNameLabel')}
+          </label>
+          <input
+            className="input"
+            value={name}
+            autoFocus
+            maxLength={60}
+            onChange={(e) => {
+              setName(e.target.value)
+              slots.setErr('')
+            }}
+            placeholder={t('groupNamePlaceholder')}
+          />
+        </div>
+        <div className="field-row" style={{ display: 'flex', alignItems: 'stretch', gap: 12, marginBottom: 12 }}>
+          <GroupImageCell
+            slots={slots}
+            target="design"
+            label={t('groupDesignLabel')}
+            capture={{
+              label: capBusy === 'figma' ? t('gcCapturing') : t('gcCapFigma'),
+              busy: capBusy === 'figma',
+              title: figmaUrl.trim() || undefined,
+              onClick: () => {
+                // 双采集互斥：任一采集进行中不再弹链接输入
+                if (!capBusy) setLinkModal('figma')
+              }
+            }}
+          />
+          <GroupImageCell
+            slots={slots}
+            target="screenshot"
+            label={t('groupShotLabel')}
+            capture={{
+              label: capBusy === 'dev' ? t('gcCapturing') : t('gcCapDev'),
+              busy: capBusy === 'dev',
+              // 开发页采集依赖设计稿基准（视口对齐/长图高度）：未采集设计稿时锁定并提示
+              locked: !slots.design,
+              title: devUrl.trim() || undefined,
+              onClick: () => {
+                if (capBusy) return
+                if (!slots.design) {
+                  showToast(t('capNeedDesignFirst'))
+                  return
+                }
+                setLinkModal('dev')
+              }
+            }}
+          />
+        </div>
+        {devCapUrl && !slots.screenshot && (
+          <div className="gc-preview">
+            <DevShotCapturer
+              key={devCapNonce}
+              ref={capturerRef}
+              devUrl={devCapUrl}
+              viewportWidth={devVp.width}
+              designHeight={devVp.height}
+              onCaptured={handleShotCaptured}
+              onFail={handleShotFailed}
+            />
           </div>
         )}
+        {(capErr || slots.err) && (
+          <p className="gc-error">
+            {capErr || slots.err}
+            {capErr && devCapUrl && capBusy === null && (
+              <button type="button" className="btn-bare gc-dev-retry" onClick={retryShot}>
+                {t('capRetry')}
+              </button>
+            )}
+          </p>
+        )}
+        <div className="modal-actions">
+          <span className="modal-spacer" />
+          <button type="button" className="btn-secondary" onClick={onCancel} disabled={creating}>
+            {tr('cancel', 'common')}
+          </button>
+          <button type="button" className="btn-primary" onClick={() => void create()} disabled={creating}>
+            {creating ? t('groupCreating') : t('groupCreateBtn')}
+          </button>
+        </div>
       </div>
+      {linkModal && (
+        <LinkInputModal
+          title={linkModal === 'figma' ? t('linkFigmaTitle') : t('linkDevTitle')}
+          desc={linkModal === 'figma' ? t('linkFigmaDesc') : t('linkDevDesc')}
+          placeholder={linkModal === 'figma' ? t('linkFigmaPlaceholder') : t('linkDevPlaceholder')}
+          scheme={linkModal === 'figma' ? 'https' : 'http'}
+          initialValue={linkModal === 'figma' ? figmaUrl : devUrl}
+          confirmText={t('linkConfirm')}
+          cancelText={tr('cancel', 'common')}
+          onConfirm={linkModal === 'figma' ? confirmFigmaLink : confirmDevLink}
+          onCancel={() => setLinkModal(null)}
+        />
+      )}
     </div>
   )
 }
@@ -3292,10 +3192,10 @@ function GroupEditImagesModal({ group, onCancel }: { group: CompareGroup; onCanc
 
   return (
     <div className="modal-mask" onClick={() => !saving && onCancel()}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+      <div className="modal group-slots-modal" onClick={(e) => e.stopPropagation()}>
         <h3>{t('editImagesTitle', { name: group.name })}</h3>
         <p className="settings-desc">{t('groupCreateDesc')}</p>
-        <div className="field-row" style={{ display: 'flex', gap: 12, marginBottom: 12 }}>
+        <div className="field-row" style={{ display: 'flex', alignItems: 'stretch', gap: 12, marginBottom: 12 }}>
           <GroupImageCell slots={slots} target="design" label={t('groupDesignLabel')} />
           <GroupImageCell slots={slots} target="screenshot" label={t('groupShotLabel')} />
         </div>

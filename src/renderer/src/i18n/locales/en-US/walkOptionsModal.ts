@@ -2,9 +2,10 @@
 export default {
   cancel: 'Cancel',
   save: 'Save',
+  startWalk: 'Start AI Walkthrough',
   // Check options modal
   checkTitle: 'Custom Checks',
-  checkDesc: 'Configure the check scope and output style for auto walkthrough and AI visual comparison. Applies to future walkthroughs of this project after saving.',
+  checkDesc: 'Configure the check scope and output style for auto walkthrough and AI visual comparison. Clicking "Start AI Walkthrough" runs the check right away with this configuration.',
   secDimensions: 'Check dimensions',
   secDepth: 'Check depth',
   secAnalysis: 'AI analysis',
