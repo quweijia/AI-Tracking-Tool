@@ -7257,15 +7257,11 @@ button.root-icon {
 }
 
 /* ---------- 自动走查面板布局 ---------- */
+/* 走查引擎根节点：挂在 .compare-body（flex 行）里，可见内容全部为 fixed 定位
+   （采集 webview / 弹窗遮罩 / 抽屉）或 Portal 渲染到外部消息槽，自身不生成盒子
+   （display:contents），避免按旧面板的 flex:1 在画布行右侧占出一列空白 */
 .auto-walk {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  flex: 1;
-  min-width: 0;
-  height: 100%;
-  overflow: auto;
-  padding: 0;
+  display: contents;
 }
 
 .auto-walk-controls {
