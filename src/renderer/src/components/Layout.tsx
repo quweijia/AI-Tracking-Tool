@@ -1858,16 +1858,12 @@ export default function Layout({ children }: { children: ReactNode }) {
                     className="bg-task-picker-item"
                     onClick={() => {
                       setBgTaskPicker(false)
-                      // view 参数让工作台切到任务发起时的模式（手动标注 / 自动走查）
-                      navigate(`/project/${task.projectId}/page/${task.pageId}?view=${task.mode}`)
+                      navigate(`/project/${task.projectId}/page/${task.pageId}`)
                     }}
                   >
                     <span className={`bg-task-dot${task.status === 'running' ? ' running' : ''}`} aria-hidden />
                     <span className="bg-task-picker-name" title={task.pageName}>
                       {task.pageName || t('bgTaskUnnamed')}
-                    </span>
-                    <span className={`bg-task-picker-mode ${task.mode}`}>
-                      {task.mode === 'auto' ? t('bgTaskModeAuto') : t('bgTaskModeManual')}
                     </span>
                     <span className={`bg-task-picker-state${task.status === 'failed' ? ' failed' : ''}`}>
                       {task.status === 'running'
@@ -1887,7 +1883,7 @@ export default function Layout({ children }: { children: ReactNode }) {
             onClick={() => {
               // 单任务直接跳转；多任务展开选择列表
               if (bgTaskList.length <= 1) {
-                navigate(`/project/${bgTask.projectId}/page/${bgTask.pageId}?view=${bgTask.mode}`)
+                navigate(`/project/${bgTask.projectId}/page/${bgTask.pageId}`)
               } else {
                 setBgTaskPicker((v) => !v)
               }

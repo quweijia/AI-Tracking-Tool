@@ -76,7 +76,5 @@ export default {
   bgTaskStateRunning: '进行中',
   bgTaskStateDone: '已完成',
   bgTaskStateFailed: '失败',
-  bgTaskUnnamed: '未命名页面',
-  bgTaskModeManual: '手动标注',
-  bgTaskModeAuto: '自动走查'
+  bgTaskUnnamed: '未命名页面'
 }

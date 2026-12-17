@@ -122,15 +122,13 @@ export interface CompareGroup extends SoftDeleteFields {
   pageId: string
   /** 组名（页面首个默认组沿用页面名，后续组用户命名） */
   name: string
-  /** 组模式：manual=双图对比（图路径），auto=自动走查（figma/dev 链接）。缺省 manual（老数据） */
-  mode?: 'manual' | 'auto'
-  /** manual 组：本组 UI 稿（本地相对路径），缺省组迁移时复制页面字段 */
+  /** 本组 UI 稿（本地相对路径），缺省组迁移时复制页面字段 */
   designImagePath?: string
-  /** manual 组：本组开发截图（本地相对路径），缺省组迁移时复制页面字段 */
+  /** 本组开发截图（本地相对路径），缺省组迁移时复制页面字段 */
   screenshotPath?: string
-  /** auto 组：本组 Figma 画板链接（首次建组时复制页面字段，走查后随面板写回更新） */
+  /** 本组 Figma 画板链接（建组时复制页面字段，走查后写回更新） */
   figmaUrl?: string
-  /** auto 组：本组开发页面链接（首次建组时复制页面字段，走查后随面板写回更新） */
+  /** 本组开发页面链接（建组时复制页面字段，走查后写回更新） */
   devUrl?: string
   createdAt: number
 }
@@ -1068,7 +1066,6 @@ export async function ensurePageGroups(pageId: string): Promise<CompareGroup | u
       id: genId(),
       pageId,
       name: page.pageName,
-      mode: 'manual',
       designImagePath: page.designImagePath,
       screenshotPath: page.screenshotPath,
       createdAt: Date.now()
@@ -1080,31 +1077,6 @@ export async function ensurePageGroups(pageId: string): Promise<CompareGroup | u
       .filter((i) => !i.groupId)
       .toArray()
     if (orphans.length) await db.issues.bulkPut(orphans.map((i) => ({ ...i, groupId: group.id })))
-    return group
-  } catch {
-    return undefined
-  }
-}
-
-/** 幂等确保页面的 auto 域默认对比组：自动走查模式组列表与手动标注隔离，首次进入时补建。
-    默认组名沿用页面名，figma/dev 链接复制页面字段（老页面无缝迁移）；已有 auto 组直接返回最早组 */
-export async function ensureAutoGroup(pageId: string): Promise<CompareGroup | undefined> {
-  try {
-    const existing = await db.compareGroups.where('pageId').equals(pageId).toArray()
-    const autos = existing.filter((g) => !g.deletedAt && g.mode === 'auto').sort((a, b) => a.createdAt - b.createdAt)
-    if (autos.length) return autos[0]
-    const page = await db.pages.get(pageId)
-    if (!page) return undefined
-    const group: CompareGroup = {
-      id: genId(),
-      pageId,
-      name: page.pageName,
-      mode: 'auto',
-      figmaUrl: page.figmaUrl,
-      devUrl: page.devUrl,
-      createdAt: Date.now()
-    }
-    await db.compareGroups.add(group)
     return group
   } catch {
     return undefined

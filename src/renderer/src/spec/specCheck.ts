@@ -1,7 +1,7 @@
 /**
  * 程序轨规范校验：项目绑定规范的最新版本 Token × webview 采集的 DOM 样式树 → 不合规项。
  * 颜色走 ΔE CIEDE2000（复用 shared/color），数值类走绝对偏差，阴影/描边走结构比对。
- * 输出为语言无关的结构化违规项，最终 Issue 描述由调用方（AutoWalkPanel）按当前语言拼装。
+ * 输出为语言无关的结构化违规项，最终 Issue 描述由调用方（GroupWalkEngine）按当前语言拼装。
  */
 import type {
   SpecTokenValue,

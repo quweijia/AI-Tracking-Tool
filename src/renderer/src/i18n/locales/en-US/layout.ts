@@ -76,7 +76,5 @@ export default {
   bgTaskStateRunning: 'Running',
   bgTaskStateDone: 'Done',
   bgTaskStateFailed: 'Failed',
-  bgTaskUnnamed: 'Untitled page',
-  bgTaskModeManual: 'Manual',
-  bgTaskModeAuto: 'Auto walk'
+  bgTaskUnnamed: 'Untitled page'
 }

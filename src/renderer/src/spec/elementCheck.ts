@@ -4,7 +4,7 @@
  *  1. 页面上的图片是否加载失败（imgBroken）
  *  2. 设计稿里的文案元素页面上是否缺失（文本 multiset 精确匹配 + 位置邻近兜底）
  *  3. 同一位置的文案是否与设计稿不一致（动态数据场景降级为 suggestion，可忽略）
- * 输出为语言无关的结构化发现项，最终 Issue 描述由调用方（AutoWalkPanel）按当前语言拼装。
+ * 输出为语言无关的结构化发现项，最终 Issue 描述由调用方（GroupWalkEngine）按当前语言拼装。
  */
 import type { StyleNode } from '../../../shared/types'
 import type { Category, Severity } from '../db'

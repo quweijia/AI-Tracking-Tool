@@ -10,17 +10,12 @@ import { playTaskDoneSound } from '../utils/sound'
  */
 export type AiTaskStatus = 'running' | 'done' | 'failed' | 'interrupted'
 
-/** 任务来源模式：手动标注页 / 自动走查页（点击后台入口跳转时需回到对应模式） */
-export type AiTaskMode = 'manual' | 'auto'
-
 export interface AiTask {
   id: string
   pageId: string
   /** 所属项目：全局悬浮提示点击后可跳回任务所在页面 */
   projectId: string
   pageName: string
-  /** 发起任务时所在的工作模式 */
-  mode: AiTaskMode
   /** 所属对比组（页面内多组对比；组切换时据此终止上组运行中的任务） */
   groupId?: string
   status: AiTaskStatus
@@ -39,7 +34,7 @@ interface AiTasksState {
   tasks: AiTask[]
   captures: CaptureRun[]
   /** 新建任务，返回任务 id（groupId：页面内多组对比时 stamp 当前组） */
-  start: (pageId: string, projectId: string, pageName: string, mode: AiTaskMode, groupId?: string) => string
+  start: (pageId: string, projectId: string, pageName: string, groupId?: string) => string
   /** 标记某页面采集开始（发起走查时） */
   beginCapture: (pageId: string) => void
   /** 标记某页面采集结束（采集结果回传时） */
@@ -64,12 +59,12 @@ export const useAiTasksStore = create<AiTasksState>((set, get) => ({
       captures: [...s.captures.filter((c) => c.pageId !== pageId), { pageId, startedAt: Date.now() }]
     })),
   endCapture: (pageId) => set((s) => ({ captures: s.captures.filter((c) => c.pageId !== pageId) })),
-  start: (pageId, projectId, pageName, mode, groupId) => {
+  start: (pageId, projectId, pageName, groupId) => {
     const id = genTaskId()
     set((s) => ({
       tasks: [
         ...s.tasks,
-        { id, pageId, projectId, pageName, mode, ...(groupId ? { groupId } : {}), status: 'running', message: tr('running', 'aiTasks'), startedAt: Date.now() }
+        { id, pageId, projectId, pageName, ...(groupId ? { groupId } : {}), status: 'running', message: tr('running', 'aiTasks'), startedAt: Date.now() }
       ]
     }))
     return id

@@ -1,7 +1,7 @@
 /**
  * 无障碍 a11y 检查（按需叠加，默认关闭）：基于 webview 采集的 DOM 样式树做程序侧检查。
  * 覆盖 5 类高频问题：图片缺 alt、文字对比度不足、字号过小、可点目标过小、输入框无标签。
- * 输出为语言无关的结构化发现项，最终 Issue 描述由调用方（AutoWalkPanel）按当前语言拼装。
+ * 输出为语言无关的结构化发现项，最终 Issue 描述由调用方（GroupWalkEngine）按当前语言拼装。
  */
 import type { StyleNode } from '../../../shared/types'
 import { parseColor } from '../../../shared/color'

@@ -2861,8 +2861,8 @@ renderAll();
                 className="btn-secondary"
                 onClick={() => {
                   setShowUnreviewed(false)
-                  // 跳回对比工作台并直接进入「自动走查」审核视图
-                  navigate(`/project/${projectId}/page/${pageId}`, { state: { mode: 'auto' } })
+                  // 跳回对比工作台复核（走查引擎常驻画布，AI 按钮可直接发起走查）
+                  navigate(`/project/${projectId}/page/${pageId}`)
                 }}
               >
                 {t('page.backToReview')}
