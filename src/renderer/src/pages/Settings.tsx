@@ -1684,6 +1684,8 @@ function AuthAppModal({
   const { t } = useTranslation('settings')
   const [cred, setCred] = useState<Record<string, string>>({})
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
+  /** secret 字段显隐状态（默认全部打码，眼睛按钮切换查看） */
+  const [shown, setShown] = useState<Record<string, boolean>>({})
 
   useEffect(() => {
     window.electronAPI.getConfig().then((cfg) => {
@@ -1742,12 +1744,38 @@ function AuthAppModal({
         {fields.map((fd) => (
           <div className="auth-modal-field" key={fd.key}>
             <label className="field-label">{fd.label}</label>
-            <input
-              className="input"
-              placeholder={fd.placeholder}
-              value={cred[fd.key] ?? ''}
-              onChange={(e) => setCred({ ...cred, [fd.key]: e.target.value })}
-            />
+            <div className={fd.secret ? 'auth-secret-wrap' : undefined}>
+              <input
+                className="input"
+                placeholder={fd.placeholder}
+                type={fd.secret && !shown[fd.key] ? 'password' : 'text'}
+                autoComplete="off"
+                value={cred[fd.key] ?? ''}
+                onChange={(e) => setCred({ ...cred, [fd.key]: e.target.value })}
+              />
+              {fd.secret ? (
+                <button
+                  type="button"
+                  className="auth-secret-toggle"
+                  onClick={() => setShown((s) => ({ ...s, [fd.key]: !s[fd.key] }))}
+                  aria-label={shown[fd.key] ? t('hideSecret') : t('showSecret')}
+                  title={shown[fd.key] ? t('hideSecret') : t('showSecret')}
+                >
+                  {shown[fd.key] ? (
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" />
+                      <circle cx="12" cy="12" r="3" />
+                    </svg>
+                  ) : (
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" />
+                      <circle cx="12" cy="12" r="3" />
+                      <path d="m3 3 18 18" />
+                    </svg>
+                  )}
+                </button>
+              ) : null}
+            </div>
           </div>
         ))}
         {extra}

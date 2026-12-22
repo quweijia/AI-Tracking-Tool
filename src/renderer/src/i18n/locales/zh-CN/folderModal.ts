@@ -8,6 +8,9 @@ export default {
   openFolder: '打开该文件夹',
   iconLabel: '文件夹 Icon',
   colorLabel: 'Icon 颜色',
+  // 所属端（项目端分类）
+  platformLabel: '所属端',
+  platformMoveHint: '切换端后，子文件夹将一并迁移',
   deleteFolder: '删除文件夹',
   deleteConfirm: '确定删除文件夹「{{name}}」吗？\n其下所有子文件夹、页面、标注与图片文件将一并删除，删除后不可恢复。',
   cancel: '取消',

@@ -111,7 +111,7 @@ interface Props {
   onCancel: () => void
 }
 
-export default function IssueEditorModal({ issue, mode, onSave, onDelete, onCancel, hideTargetImage }: Props & { hideTargetImage?: boolean }) {
+export default function IssueEditorModal({ issue, mode, onSave, onDelete, onCancel, hideTargetImage, no }: Props & { hideTargetImage?: boolean; /** 标注序号（清单/画布/报告统一编号），仅编辑模式展示 */ no?: number }) {
   const { t } = useTranslation('issueEditorModal')
   const [description, setDescription] = useState(issue.description)
   const [severity, setSeverity] = useState<Severity>(issue.severity)
@@ -347,7 +347,11 @@ export default function IssueEditorModal({ issue, mode, onSave, onDelete, onCanc
         onPaste={handlePaste}
       >
         <div className="modal issue-editor-modal">
-          <h3>{t(mode === 'create' ? 'titleCreate' : 'titleEdit')}</h3>
+          <h3>
+            {t(mode === 'create' ? 'titleCreate' : 'titleEdit')}
+            {/* 标注序号（清单/画布/报告统一编号），仅编辑已有标注时展示 */}
+            {mode === 'edit' && typeof no === 'number' && <span className="issue-no-badge">#{no}</span>}
+          </h3>
 
           <label className="field-label">{t('description')}</label>
           <textarea

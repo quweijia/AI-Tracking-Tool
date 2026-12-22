@@ -176,11 +176,11 @@ export default {
   bindAction: 'Bind spec',
   changeSpec: 'Switch to this spec',
   unbind: 'Unbind',
-  // Platforms (sidebar group items)
-  platform_h5: 'Mobile Specs',
-  platform_pc: 'PC Specs',
-  platform_dashboard: 'Dashboard Specs',
-  platform_electron: 'Electron Specs',
+  // Platforms (sidebar group items): plain platform names, no "Specs" suffix
+  platform_h5: 'Mobile',
+  platform_pc: 'PC',
+  platform_dashboard: 'Dashboard',
+  platform_electron: 'Electron',
   // Spec modal (SpecModal)
   specCreateTitle: 'New Spec',
   specEditTitle: 'Edit Spec',

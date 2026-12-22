@@ -1,12 +1,13 @@
-import { db, type WalkDeleteEntry } from './db'
+import { db, type Platform, type WalkDeleteEntry } from './db'
 import { productDb, type ProductDeleteEntry } from './db/product'
 import { tr } from './i18n'
 import { showToast } from './components/Toast'
 
 /** 位置快照：Cmd+Z 撤销拖拽排序 / 移动层级所需的最小还原数据
  *  文件夹按 parentId（undefined = 根级），页面/标注集按 folderId（undefined = 根级）；
- *  页面/标注集含 projectId（跨项目移动后撤销需还原所属项目） */
-type ItemSnap = { id: string; projectId?: string; parentId?: string; folderId?: string; sortNo?: number }
+ *  页面/标注集含 projectId（跨项目移动后撤销需还原所属项目）；
+ *  含 platform（跨端迁移撤销需还原端归属，产品库无端概念时为 undefined 无副作用） */
+type ItemSnap = { id: string; projectId?: string; parentId?: string; folderId?: string; sortNo?: number; platform?: Platform }
 
 /** 撤销栈条目：位置快照（拖拽排序 / 移动）或删除快照（批量删除撤回，LIFO 交错正确） */
 type UndoEntry =
@@ -30,8 +31,8 @@ export async function pushUndo(mode: 'walk' | 'product'): Promise<void> {
   const stack = undoStacks[mode]
   stack.push({
     kind: 'pos',
-    folders: folders.map((f) => ({ id: f.id, parentId: f.parentId, sortNo: f.sortNo })),
-    pages: pages.map((p) => ({ id: p.id, projectId: p.projectId, folderId: p.folderId, sortNo: p.sortNo }))
+    folders: folders.map((f) => ({ id: f.id, parentId: f.parentId, sortNo: f.sortNo, platform: (f as { platform?: Platform }).platform })),
+    pages: pages.map((p) => ({ id: p.id, projectId: p.projectId, folderId: p.folderId, sortNo: p.sortNo, platform: (p as { platform?: Platform }).platform }))
   })
   if (stack.length > 30) stack.shift()
 }
@@ -62,8 +63,8 @@ export async function undoOnce(mode: 'walk' | 'product'): Promise<boolean> {
   const folderTable = mode === 'walk' ? db.folders : productDb.folders
   const pageTable = mode === 'walk' ? db.pages : productDb.sets
   await Promise.all([
-    ...entry.folders.map((s) => folderTable.update(s.id, { parentId: s.parentId, sortNo: s.sortNo })),
-    ...entry.pages.map((s) => pageTable.update(s.id, { projectId: s.projectId, folderId: s.folderId, sortNo: s.sortNo }))
+    ...entry.folders.map((s) => folderTable.update(s.id, { parentId: s.parentId, sortNo: s.sortNo, platform: s.platform })),
+    ...entry.pages.map((s) => pageTable.update(s.id, { projectId: s.projectId, folderId: s.folderId, sortNo: s.sortNo, platform: s.platform }))
   ])
   return true
 }

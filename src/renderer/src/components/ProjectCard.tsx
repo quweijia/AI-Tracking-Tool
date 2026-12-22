@@ -128,7 +128,12 @@ export interface CardDnd {
 }
 
 /** 项目卡片（平铺视图）：平台标签 + 标注解决进度 + 版本/页面统计 + 更新时间；可拖动排序 */
-export function ProjectCard({ project, dnd }: { project: Project; dnd?: CardDnd }) {
+export function ProjectCard({ project, dnd, onContextMenu }: {
+  project: Project
+  dnd?: CardDnd
+  /** 右键菜单（项目列表页：编辑/删除项目） */
+  onContextMenu?: (e: React.MouseEvent) => void
+}) {
   const { t } = useTranslation('projectCard')
   const stats = useProjectStats(project.id)
 
@@ -137,6 +142,7 @@ export function ProjectCard({ project, dnd }: { project: Project; dnd?: CardDnd 
       to={`/project/${project.id}`}
       className={`project-card card${dnd?.dragging ? ' dragging' : ''}${dnd?.dropPos ? ` drop-${dnd.dropPos}` : ''}`}
       {...dnd?.handlers}
+      onContextMenu={onContextMenu}
     >
       <div className="card-top">
         <ProjectLogo project={project} size={40} />
@@ -157,7 +163,11 @@ export function ProjectCard({ project, dnd }: { project: Project; dnd?: CardDnd 
 }
 
 /** 项目行（列表视图）：端类型列固定宽，右侧明细对齐不随端数量偏移；可拖动排序 */
-export function ProjectRow({ project, dnd }: { project: Project; dnd?: CardDnd }) {
+export function ProjectRow({ project, dnd, onContextMenu }: {
+  project: Project
+  dnd?: CardDnd
+  onContextMenu?: (e: React.MouseEvent) => void
+}) {
   const { t } = useTranslation('projectCard')
   const stats = useProjectStats(project.id)
   const pct = !stats ? 0 : stats.total === 0 ? 0 : Math.round((stats.resolved / stats.total) * 100)
@@ -167,6 +177,7 @@ export function ProjectRow({ project, dnd }: { project: Project; dnd?: CardDnd }
       to={`/project/${project.id}`}
       className={`project-row${dnd?.dragging ? ' dragging' : ''}${dnd?.dropPos ? ` drop-${dnd.dropPos}` : ''}`}
       {...dnd?.handlers}
+      onContextMenu={onContextMenu}
     >
       <ProjectLogo project={project} size={32} />
       <span className="row-name">{project.name}</span>

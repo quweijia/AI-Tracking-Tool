@@ -108,7 +108,6 @@ src/
     ├── stores/      # zustand 状态
     ├── db/          # Dexie 数据模型、级联删除与回收站清理
     └── styles/      # 全局样式（深浅色主题变量）
-swiftui/          # SwiftUI 原生版（开发中，核心模块对等移植）
 ```
 
 ## License

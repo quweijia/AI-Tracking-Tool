@@ -21,6 +21,7 @@ import {
   CATEGORY_UNSET,
   db,
   genId,
+  isRegion,
   touchPage,
   aiAnnotationsToIssues,
   type CompareGroup,
@@ -28,7 +29,7 @@ import {
   type WalkthroughPage
 } from '../db'
 import { confirmDialog } from './ConfirmDialog'
-import DevBrowser, { type DevBrowserHandle, isLoginUrl } from './DevBrowser'
+import DevBrowser, { type DevBrowserHandle, isLoginUrl, MIN_GUEST_ZOOM } from './DevBrowser'
 import MatchConfirmDrawer, { type PendingPair } from './MatchConfirmDrawer'
 import ExemptResultDrawer from './ExemptResultDrawer'
 import LayeredResultDrawer from './LayeredResultDrawer'
@@ -36,6 +37,7 @@ import { WalkCheckOptionsModal, WalkAdvancedModal } from './WalkOptionsModal'
 import { buildSkillGuides, type SkillItemLite } from '../utils/skillGuide'
 import SkillStatsPanel from './SkillStatsPanel'
 import { appendWalkRun, readWalkRuns, type WalkRunRecord } from '../utils/skillStats'
+import { deleteWalkSnapshot, loadWalkSnapshot, saveWalkSnapshot } from '../utils/walkSnapshotCache'
 import {
   checkSpec,
   formatSpecSummary,
@@ -146,6 +148,168 @@ function readImageSize(dataUrl: string): Promise<{ width: number; height: number
   })
 }
 
+/** 加载图片（失败返回 null：拾取内容校验的容错路径，取不到即视为校验不可用） */
+function loadImageOrNull(dataUrl: string): Promise<HTMLImageElement | null> {
+  return new Promise((resolve) => {
+    const img = new Image()
+    img.onload = () => resolve(img)
+    img.onerror = () => resolve(null)
+    img.src = dataUrl
+  })
+}
+
+/** 图片指定区域重采样为 32×32 灰度阵列（0-1）：拾取内容比对的统一基准（消除分辨率差异） */
+function regionGray32(img: HTMLImageElement, sx: number, sy: number, sw: number, sh: number): Float32Array | null {
+  const N = 32
+  try {
+    const cv = document.createElement('canvas')
+    cv.width = N
+    cv.height = N
+    const ctx = cv.getContext('2d', { willReadFrequently: true })
+    if (!ctx) return null
+    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, N, N)
+    const px = ctx.getImageData(0, 0, N, N).data
+    const gray = new Float32Array(N * N)
+    for (let i = 0; i < gray.length; i++) {
+      const o = i * 4
+      gray[i] = (0.299 * px[o] + 0.587 * px[o + 1] + 0.114 * px[o + 2]) / 255
+    }
+    return gray
+  } catch {
+    return null
+  }
+}
+
+/** 区域钳制到图片边界，越界后不足 8px 返回 null（区域不可信，跳过比对） */
+function clampRegion(
+  natW: number,
+  natH: number,
+  x: number,
+  y: number,
+  w: number,
+  h: number
+): [number, number, number, number] | null {
+  const x1 = Math.max(0, x)
+  const y1 = Math.max(0, y)
+  const x2 = Math.min(natW, x + w)
+  const y2 = Math.min(natH, y + h)
+  if (x2 - x1 < 8 || y2 - y1 < 8) return null
+  return [x1, y1, x2 - x1, y2 - y1]
+}
+
+/** 拾取内容一致性校验：拾取元素的 live 画面区域与截图同位置区域做像素比对（32×32 灰度
+ *  平均绝对差，0-1）。页面在采集后发生变化（内容增删/位移）时两图错位，差异显著超渲染
+ *  噪声基线（~0.02-0.05），阈值 0.12 判不一致。返回 false=不一致（仅提示重新采集，不拦截
+ *  落库）；任一侧取不到、区域越界过小、绘制失败均视为一致（校验不可用 ≠ 内容不一致）。
+ *  basisW 为截图侧布局宽（group.shotViewportWidth，采集时刻真实布局宽），frameBasisW 为
+ *  live 帧侧布局宽（拾取基准宽，缺省与截图侧同）——两者可不同（采集窗口边框差 4px 等） */
+async function verifyPickContent(
+  shotUrl: string,
+  frameUrl: string,
+  basisW: number,
+  el: { docRect: { left: number; top: number; width: number; height: number }; scroll: { x: number; y: number } },
+  frameBasisW?: number
+): Promise<boolean> {
+  try {
+    if (!shotUrl || !frameUrl || !(basisW > 0)) return true
+    const [shot, frame] = await Promise.all([loadImageOrNull(shotUrl), loadImageOrNull(frameUrl)])
+    if (!shot || !frame) return true
+    // 截图侧：截图像素宽 / 截图布局宽 = 像素密度，文档坐标 × 密度 = 图内区域
+    const ks = shot.naturalWidth / basisW
+    const shotReg = clampRegion(
+      shot.naturalWidth,
+      shot.naturalHeight,
+      el.docRect.left * ks,
+      el.docRect.top * ks,
+      el.docRect.width * ks,
+      el.docRect.height * ks
+    )
+    if (!shotReg) return true
+    // live 帧侧：帧覆盖拾取时刻 guest 视口（布局宽 = 拾取基准宽），文档坐标 − 滚动 = 视口坐标
+    const kf = frame.naturalWidth / (frameBasisW && frameBasisW > 0 ? frameBasisW : basisW)
+    const frameReg = clampRegion(
+      frame.naturalWidth,
+      frame.naturalHeight,
+      (el.docRect.left - el.scroll.x) * kf,
+      (el.docRect.top - el.scroll.y) * kf,
+      el.docRect.width * kf,
+      el.docRect.height * kf
+    )
+    if (!frameReg) return true
+    const g1 = regionGray32(shot, shotReg[0], shotReg[1], shotReg[2], shotReg[3])
+    const g2 = regionGray32(frame, frameReg[0], frameReg[1], frameReg[2], frameReg[3])
+    if (!g1 || !g2) return true
+    let sum = 0
+    for (let i = 0; i < g1.length; i++) sum += Math.abs(g1[i] - g2[i])
+    return sum / g1.length < 0.12
+  } catch {
+    return true
+  }
+}
+
+/** 在采集时刻 DOM 快照（与开发截图同一次采集、同一文档坐标系）中找拾取元素的最佳匹配节点。
+ *  动态站点拾取时活页已相对截图重排（deepseek 实测数十秒页脚位移 109px），活页 docRect 落到
+ *  截图上必然偏移——此前「拾取标注偏下/偏移」的真正根因；快照节点坐标与截图严格同源，命中即
+ *  精确对齐。策略：同标签（name 前缀）+ 宽度不离谱（防错配容器/兄弟节点）+ 位置就近
+ *  （|Δx|+|Δy| ≤ 150）或文本互相包含（动态重排下文本是更强的身份信号，阈值放宽到 800）。
+ *  未命中返回 null（调用方回落活页 docRect）。快照节点 x/y 为文档绝对坐标（采集时页面已滚动
+ *  置顶，getBoundingClientRect + scrollX/Y） */
+function matchSnapshotRect(
+  root: unknown,
+  tag: string,
+  docRect: { left: number; top: number; width: number; height: number },
+  text: string
+): { x: number; y: number; width: number; height: number } | null {
+  try {
+    const t = tag.toLowerCase()
+    const want = (text || '').replace(/\s+/g, ' ').trim().slice(0, 200)
+    let best: { score: number; x: number; y: number; width: number; height: number } | null = null
+    const walk = (n: unknown): void => {
+      const node = n as {
+        name?: string
+        text?: string
+        x?: number
+        y?: number
+        width?: number
+        height?: number
+        children?: unknown[]
+      }
+      if (!node || typeof node !== 'object') return
+      if (
+        typeof node.name === 'string' &&
+        typeof node.x === 'number' &&
+        typeof node.y === 'number' &&
+        typeof node.width === 'number' &&
+        typeof node.height === 'number' &&
+        node.width > 0 &&
+        node.height > 0 &&
+        node.name.toLowerCase().split('.')[0] === t
+      ) {
+        const sizeOk = node.width >= docRect.width / 3 - 8 && node.width <= docRect.width * 3 + 8
+        if (sizeOk) {
+          const d = Math.abs(node.x - docRect.left) + Math.abs(node.y - docRect.top)
+          const nodeText = (node.text || '').replace(/\s+/g, ' ').trim()
+          const textEq =
+            want.length > 0 &&
+            nodeText.length > 0 &&
+            (nodeText === want || nodeText.includes(want) || want.includes(nodeText))
+          const score = textEq ? d - 10_000 : d
+          if ((textEq ? d <= 800 : d <= 150) && (!best || score < best.score)) {
+            best = { score, x: node.x, y: node.y, width: node.width, height: node.height }
+          }
+        }
+      }
+      if (Array.isArray(node.children)) node.children.forEach(walk)
+    }
+    walk(root)
+    // best 在闭包内赋值，TS 收窄不到非空类型，此处显式断言
+    const hit = best as { score: number; x: number; y: number; width: number; height: number } | null
+    return hit ? { x: hit.x, y: hit.y, width: hit.width, height: hit.height } : null
+  } catch {
+    return null
+  }
+}
+
 /** 归一化矩形重叠度（IoU） */
 function rectIoU(
   a: { x: number; y: number; width: number; height: number },
@@ -198,6 +362,10 @@ export interface GroupWalkEngineHandle {
   startWalk: () => void
   /** 进入网页元素拾取模式（网页视图覆盖截图槽位，点选元素落库为问题） */
   startPickElement: () => void
+  /** 取消元素拾取（等同页内 ESC）：宿主拾取按钮开关态的「关」路径 */
+  cancelPickElement: () => void
+  /** 统一退出拾取：同步复位引擎 overlay（picking/pickHold）+ 结束拾取脚本轮询（弹窗/采集类入口前置调用） */
+  exitPickMode: () => void
 }
 
 interface GroupWalkEngineProps {
@@ -208,8 +376,15 @@ interface GroupWalkEngineProps {
   issues: Issue[]
   /** 开发截图画布容器 ref（网页视图 overlay / 拾取模式 / 隐藏采集画板定位测量用） */
   shotSlotRef: RefObject<HTMLDivElement | null>
+  /** 宿主画布缩放：拾取覆盖视图跟随该比例，避免拾取时右图视觉从放大态缩回 100% */
+  zoom?: number
   /** 拾取元素落库后回调：宿主打开问题编辑弹窗 */
   onEditIssue: (issue: Issue) => void
+  /** 拾取元素落库后回调（连续拾取用）：打开编辑弹窗并等待其关闭（保存/取消/删除均算关闭），
+   *  resolve 后引擎自动恢复拾取等待下一次点击；未提供时退回 onEditIssue 不等待 */
+  onEditIssueWait?: (issue: Issue) => Promise<void>
+  /** 拾取模式变化外报：宿主拾取按钮据此切换开/关态 */
+  onPickingChange?: (picking: boolean) => void
   /** 挂载后自动发起一次走查（导出报告等入口直达），只触发一次 */
   autoStart?: boolean
 }
@@ -220,7 +395,7 @@ interface GroupWalkEngineProps {
  * 走查结果（imgSet='walk'）与手动标注同画布合流展示，本组件不再渲染结果视图，由宿主主画布与问题清单承担。
  */
 const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(function GroupWalkEngine(
-  { page, group, issues, shotSlotRef, onEditIssue, autoStart = false },
+  { page, group, issues, shotSlotRef, onEditIssue, onEditIssueWait, onPickingChange, autoStart = false, zoom = 1 },
   ref
 ) {
   const { t } = useTranslation('autoWalkPanel')
@@ -300,6 +475,56 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
   const [webSlotRect, setWebSlotRect] = useState<{ left: number; top: number; width: number; height: number } | null>(null)
   /** 元素拾取进行中（拾取时网页视图以 overlay 覆盖截图槽位） */
   const [picking, setPicking] = useState(false)
+  /** 拾取暂停：拾取标注的编辑弹窗打开期间置位——overlay 让位给弹窗（点击穿透到 modal-mask，
+   *  层级压到 mask 之下），弹窗关闭后恢复拾取继续下一次点选 */
+  const [pickHold, setPickHold] = useState(false)
+  /** 拾取覆盖层标注回显用：整页拼接截图覆盖的文档高（截图像素反推，渲染态缓存） */
+  const [shotDocH, setShotDocH] = useState(0)
+  /** 拾取期间 guest 滚动位置（doc px，轮询同步）：覆盖层内回显标注需随滚动平移才与 live 页面对齐 */
+  const [pickScrollY, setPickScrollY] = useState(0)
+  /** 拾取状态外报给宿主：拾取按钮据此切换开/关样式与点击行为 */
+  const onPickingChangeRef = useRef(onPickingChange)
+  onPickingChangeRef.current = onPickingChange
+  useEffect(() => {
+    onPickingChangeRef.current?.(picking)
+  }, [picking])
+  /** 拾取期间宿主层 ESC 兜底退出：页内 ESC 依赖 webview 键盘焦点（未点击过画布时不聚焦），
+   *  宿主监听保证任何焦点状态下都能退出拾取；编辑弹窗打开期间不接管（弹窗自身 ESC=关闭弹窗恢复拾取） */
+  useEffect(() => {
+    if (!picking || pickHold) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      devBrowserRef.current?.cancelPick()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [picking, pickHold])
+  /** 拾取期间轮询 guest 滚动位置：覆盖层回显标注随滚动平移与 live 页面对齐（导航/重载后归零自动收敛） */
+  useEffect(() => {
+    if (!picking) {
+      setPickScrollY(0)
+      return
+    }
+    let alive = true
+    const tick = () => {
+      devBrowserRef.current
+        ?.evaluate('window.scrollY||0')
+        .then((v) => {
+          if (alive) setPickScrollY(Number(v) || 0)
+        })
+        .catch(() => {})
+    }
+    tick()
+    const timer = window.setInterval(tick, 200)
+    return () => {
+      alive = false
+      window.clearInterval(timer)
+      setPickScrollY(0)
+    }
+    // zoom/webSlotRect 变化（画布缩放）→ webFitScale 变 → webview 元素表面重设 bounds
+    // （guest 布局尺寸不变），缩放瞬间仍可能触发滚动锚定调整；依赖它们让缩放变化时立即
+    // 重取滚动位置，避免回显框暂态错位
+  }, [picking, zoom, webSlotRect])
 
   // 组的 devUrl 变化（新建/编辑链接）：同步加载 URL 并清除待采集守卫
   useEffect(() => {
@@ -395,15 +620,32 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
 
   /** 走查轨问题（imgSet='walk'，与手动标注同画布合流展示，引擎只读写本轨） */
   const walkIssues = useMemo(() => issues.filter((i) => i.imgSet === 'walk'), [issues])
+  /** 拾取产生的标注（elementSource='picker'）：拾取覆盖层内回显，避免重复拾取同一元素。
+   *  num = 全量 issues 序号（过滤区域框后按创建时间排序，与画布/清单编号口径一致） */
+  const pickMarks = useMemo(() => {
+    const order = new Map(
+      [...issues]
+        .filter((i) => !isRegion(i))
+        .sort((a, b) => a.createdAt - b.createdAt)
+        .map((i, ix) => [i.id, ix + 1])
+    )
+    return walkIssues
+      .filter((i) => i.elementSource === 'picker' && i.targetImage === 'screenshot' && i.shape === 'rect')
+      .map((i) => ({ issue: i, num: order.get(i.id) ?? 0 }))
+  }, [issues, walkIssues])
 
   /** 内嵌画板视口：宽度取 Figma 画板尺寸（未读到时回退设计图原始宽），高度取画板原始高度（未匹配回退设计图高/固定基准） */
-  const previewVp = useMemo(
-    () => ({
-      width: figmaWidth ?? designSize?.width ?? 1440,
+  const previewVp = useMemo(() => {
+    // designSize 是设计图 PNG 物理像素：2x Retina 导出（如 3848）在 Figma 尺寸未就绪/获取
+    // 失败时被当布局宽兜底，guest 按物理像素重排 → 采集/拾取与既有截图坐标系整体错位。
+    // 截图侧记录宽是采集时刻真实布局宽（截图即证据），兜底宽与之偏差超 1.5 倍时以记录为准
+    const shotW = group.shotViewportWidth && group.shotViewportWidth > 0 ? group.shotViewportWidth : 0
+    const fallbackW = designSize?.width ?? 1440
+    return {
+      width: figmaWidth ?? (shotW > 0 && fallbackW / shotW > 1.5 ? shotW : fallbackW),
       height: figmaHeight ?? designSize?.height ?? WALK_VP_HEIGHT
-    }),
-    [figmaWidth, figmaHeight, designSize]
-  )
+    }
+  }, [figmaWidth, figmaHeight, designSize, group.shotViewportWidth])
   /** 采集目标高度：取 Figma 画板高度，未取到时回退设计图高度（仍无则由采集侧回退文档实际高度） */
   const captureTargetHeight = figmaHeight ?? designSize?.height ?? undefined
 
@@ -435,6 +677,25 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
     () => Math.min(1, stageWin.w / stageVp.width, stageWin.h / stageVp.height),
     [stageWin, stageVp]
   )
+  /** 拼接截图覆盖文档高（渲染态）：拾取回显标注按「文档 px × webFitScale」定位需要此真源 */
+  useEffect(() => {
+    if (!walkShotUrl) {
+      setShotDocH(0)
+      return
+    }
+    let alive = true
+    const img = new Image()
+    img.onload = () => {
+      if (alive) setShotDocH(img.naturalWidth > 0 ? (img.naturalHeight * stageVp.width) / img.naturalWidth : 0)
+    }
+    img.onerror = () => {
+      if (alive) setShotDocH(0)
+    }
+    img.src = walkShotUrl
+    return () => {
+      alive = false
+    }
+  }, [walkShotUrl, stageVp.width])
 
   /** 批量落库（imgSet='walk'），并按来源去重：程序校验结果（Token/元素清单/a11y）优先，AI 视觉仅保留未被覆盖的 */
   const saveIssues = async (
@@ -488,13 +749,45 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
     }
   }
 
+  /** 采集缓存惰性恢复：内存缓存缺失（应用重启）时从持久化快照回填 lastRunRef / walkRunCache。
+   *  恢复的快照与开发截图严格同源（同一次采集）：拾取坐标锚定（matchSnapshotRect）、归一化
+   *  基准（viewport）、直识程序校验在重启后继续可用，动态页面活页坐标漂移不再直接落库。
+   *  返回当前可用缓存（无任何快照时返回原内存值，可能为 null） */
+  const ensureWalkCache = async (): Promise<LastRunCache | null> => {
+    const hit = walkRunCache.get(group.id) ?? null
+    if (hit?.domRoot) return hit
+    const persisted = await loadWalkSnapshot(group.id)
+    if (!persisted?.domRoot) return hit
+    // 单位污染检测：快照 viewport 必须与截图侧记录的逻辑宽同源（同一次采集）。实测设计图为
+    // 2x 导出且 Figma 尺寸未就绪时采集，布局宽会落到设计图物理像素（3848 vs 记录 1924），
+    // 快照整棵 DOM 树坐标系随之污染；重启后回填会让拾取把页面强制重排到错误宽度（画板尺寸
+    // 突变、与截图不统一）。偏差超阈值时弃用并清除毒快照，回退到 figmaWidth/记录宽链条
+    const shotW = group.shotViewportWidth && group.shotViewportWidth > 0 ? group.shotViewportWidth : 0
+    if (shotW > 0 && persisted.viewport?.width && Math.abs(persisted.viewport.width - shotW) > 4) {
+      void deleteWalkSnapshot(group.id)
+      return hit
+    }
+    const merged: LastRunCache = {
+      designDataUrl: hit?.designDataUrl || walkDesignUrl || '',
+      shotDataUrl: hit?.shotDataUrl || walkShotUrl || '',
+      designRoot: persisted.designRoot,
+      domRoot: persisted.domRoot,
+      viewport: persisted.viewport ?? hit?.viewport,
+      frameSize: persisted.frameSize ?? hit?.frameSize
+    }
+    lastRunRef.current = merged
+    walkRunCache.set(group.id, merged)
+    return merged
+  }
+
   // ===== 走查（横幅 AI 按钮 / 自动直达）：校验 → 加载页面 → 自动采集 =====
   const startWalk = async () => {
     // 采集进行中仍禁止；AI 识别中放行（确认后先中断旧任务再重走）
     if (embedSending) return
-    // 双图直识：组内双图已就位（创建/采集成功后落盘、上一轮走查结果）→ 直接进行 AI 识别，
-    // 不再重读 Figma 设计稿、也不再重采开发 URL；程序轨校验依赖采集回传的页面 DOM，直识路径跳过
-    const cachedRun = walkRunCache.get(group.id)
+    // 拾取激活时先退出：采集/识别都与拾取会话互斥，overlay 不收起会残留叠加
+    if (picking) exitPickMode()
+    // 双图直识：组内双图已就位（创建/采集成功后落盘、上一轮走查结果）→ 不重读 Figma 设计稿、
+    // 不重采开发 URL，直接复用采集快照跑程序轨校验 + AI 识别（快照随采集持久化，重启后仍可用）
     if (walkDesignUrl && walkShotUrl) {
       if (!(await confirmDialog({ message: t('rewalkConfirm'), tone: 'danger' }))) {
         return
@@ -508,17 +801,27 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
       setMsg({ ok: true, text: t('aiRunning') })
       try {
         const cfg = await window.electronAPI.getConfig()
+        const cached = await ensureWalkCache()
         const lastRun: LastRunCache = {
           designDataUrl: walkDesignUrl,
           shotDataUrl: walkShotUrl,
-          designRoot: cachedRun?.designRoot,
-          domRoot: cachedRun?.domRoot,
-          viewport: cachedRun?.viewport,
-          frameSize: designSize ?? cachedRun?.frameSize
+          designRoot: cached?.designRoot,
+          domRoot: cached?.domRoot,
+          viewport:
+            cached?.viewport ??
+            {
+              width: group.shotViewportWidth && group.shotViewportWidth > 0 ? group.shotViewportWidth : stageVp.width,
+              height: stageVp.height
+            },
+          frameSize: designSize ?? cached?.frameSize
         }
         lastRunRef.current = lastRun
         walkRunCache.set(group.id, lastRun)
-        await runAiVisual(lastRun, cfg, [], [])
+        // 程序轨校验：快照可用时直接复算（不重新采集）；快照缺失（旧数据未存档）时仅 AI 识别
+        const prog = lastRun.domRoot
+          ? await runProgramChecks(lastRun, cfg)
+          : { specRows: [] as Issue[], elementRows: [] as Issue[], a11yRows: [] as Issue[], specToks: [] as SpecCheckToken[] }
+        await runAiVisual(lastRun, cfg, [...prog.specRows, ...prog.elementRows, ...prog.a11yRows], prog.specToks)
       } finally {
         setRunning(false)
       }
@@ -786,7 +1089,7 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
         leveled,
         lastRun.designDataUrl,
         lastRun.shotDataUrl,
-        { imgSet: 'walk' }
+        { imgSet: 'walk', shotLogicalWidth: lastRun.viewport?.width }
       )
       // AI 视觉框吸附到 DOM/Figma 真实元素矩形，消除模型坐标估算偏移
       refineAiRects(visualRows, {
@@ -828,6 +1131,122 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
     } finally {
       setRunning(false)
     }
+  }
+
+  /** 拾取标注重锚定：新采集替换开发截图后，旧归一化坐标在新截图上必然偏移（动态页面多次
+   *  采集间内容会重排，deepseek 实测分钟级页脚位移 109px）。快照与截图同源，命中即把旧标注
+   *  锚到新截图对应内容；未命中（文本/位置都对不上）保留原坐标不动。失败不阻断主流程。
+   *  必须在「保留历史标注」的截图替换路径调用（重新采集）；完整重新走查会先清空旧标注，
+   *  该路径调用为空操作，仅为兜底保留 */
+  const reanchorPickIssues = async (cap: WalkCapture): Promise<void> => {
+    try {
+      if (!cap.domRoot || cap.viewport.width <= 0) return
+      const picks = walkIssues.filter(
+        (i) => i.groupId === group.id && i.elementSource === 'picker' && !!i.element?.docRect
+      )
+      if (!picks.length) return
+      const dim = await readImageSize(cap.screenshotDataUrl).catch(() => null)
+      const newDocH =
+        dim && dim.width > 0 ? (dim.height * cap.viewport.width) / dim.width : 0
+      const clamp01 = (v: number): number => Math.max(0, Math.min(1, v))
+      for (const iss of picks) {
+        const e = iss.element
+        if (!e?.docRect) continue
+        const m = matchSnapshotRect(cap.domRoot, e.tag, e.docRect, e.label || e.text || '')
+        if (!m) continue
+        const vpH2 =
+          newDocH || e.docSize?.height || e.docRect.top + e.docRect.height
+        await db.issues.update(iss.id, {
+          x: clamp01(m.x / cap.viewport.width),
+          y: clamp01(m.y / vpH2),
+          width: clamp01(m.width / cap.viewport.width),
+          height: clamp01(m.height / vpH2)
+        })
+      }
+    } catch {
+      // 重锚定失败不阻断走查主流程
+    }
+  }
+
+  /** 程序轨三校验（Token 规范 / 元素清单 / 可选 a11y）：完整采集链路与「双图直识」共用。
+   *  各轨独立删旧插新、失败互不影响也不阻断 AI 走查；specToks 同时供 AI 阶段规范摘要使用。
+   *  lastRun 为采集时刻缓存（直识路径经持久化快照恢复，与截图同源） */
+  const runProgramChecks = async (
+    lastRun: {
+      designRoot?: unknown
+      domRoot?: unknown
+      viewport?: { width: number; height: number }
+      frameSize?: { width: number; height: number }
+    },
+    cfg: Record<string, unknown>
+  ): Promise<{ specRows: Issue[]; elementRows: Issue[]; a11yRows: Issue[]; specToks: SpecCheckToken[] }> => {
+    // 采集链路必有 viewport；直识路径快照缺失时按舞台视口兜底（仅影响校验的视口相关判定）
+    const vp = lastRun.viewport ?? { width: stageVp.width, height: stageVp.height }
+    let specRows: Issue[] = []
+    let elementRows: Issue[] = []
+    let a11yRows: Issue[] = []
+    let specToks: SpecCheckToken[] = []
+    // ===== 程序轨：设计规范 Token 校验（只依赖页面 DOM 与绑定规范，先独立落库；AI 失败也不影响）=====
+    try {
+      // 「设计 Token 合规校验」开关（自定义检查项）：关闭时跳过 Token 读取，规范校验与 AI prompt 规范摘要一并停用；
+      // 设计规范功能整体关闭（设置页「通用」）时同样跳过——自动走查只对比开发稿与设计稿，不做规范校验
+      const specCheckOn = checkOptionsRef.current.specCheck && cfg.specMenuEnabled !== false
+      if (specCheckOn) specToks = await loadProjectSpecTokens(page.projectId, page.platform)
+      if (specToks.length && lastRun.domRoot) {
+        const violations = checkSpec(lastRun.domRoot as StyleNode, specToks, vp, toleranceFromConfig(cfg))
+        if (violations.length) {
+          // 覆盖上一轮规范校验结果（程序生成行无人工确认态，状态随重跑重置）
+          const oldSpec = walkIssues.filter((i) => i.source === 'spec')
+          if (oldSpec.length) await db.issues.bulkDelete(oldSpec.map((i) => i.id))
+          specRows = violations.map(violationToIssue)
+          await db.issues.bulkAdd(specRows.map((r) => ({ ...r, groupId: group.id })))
+          void touchPage(page.id)
+        }
+      }
+    } catch {
+      // 规范校验失败不阻断走查主流程
+    }
+    // ===== 程序轨：元素清单一致性校验（图片加载失败 / 元素缺失 / 文案不一致）=====
+    try {
+      if (lastRun.designRoot && lastRun.domRoot) {
+        const findings = checkElements(
+          lastRun.designRoot as StyleNode,
+          lastRun.domRoot as StyleNode,
+          lastRun.frameSize ?? vp,
+          vp
+        )
+        // 「组件缺失」类识别易误判：受「组件存在性识别校验」开关控制（默认关闭），关闭时不产出该类发现
+        const kept = checkOptionsRef.current.componentCheck
+          ? findings
+          : findings.filter((f) => f.kind !== 'element-missing')
+        if (findings.length) {
+          // 覆盖上一轮元素清单结果（程序生成行无人工确认态，状态随重跑重置；旧行删除保持全量，不按开关过滤）
+          const oldElement = walkIssues.filter((i) => i.source === 'element')
+          if (oldElement.length) await db.issues.bulkDelete(oldElement.map((i) => i.id))
+          elementRows = kept.map(elementFindingToIssue)
+          await db.issues.bulkAdd(elementRows.map((r) => ({ ...r, groupId: group.id })))
+          void touchPage(page.id)
+        }
+      }
+    } catch {
+      // 元素清单校验失败不阻断走查主流程
+    }
+    // ===== 程序轨：无障碍 a11y 检查（默认关闭，自定义检查项中按需开启）=====
+    try {
+      if (checkOptionsRef.current.a11y && lastRun.domRoot) {
+        const findings = checkA11y(lastRun.domRoot as StyleNode, vp)
+        if (findings.length) {
+          const oldA11y = walkIssues.filter((i) => i.source === 'a11y')
+          if (oldA11y.length) await db.issues.bulkDelete(oldA11y.map((i) => i.id))
+          a11yRows = findings.map(a11yFindingToIssue)
+          await db.issues.bulkAdd(a11yRows.map((r) => ({ ...r, groupId: group.id })))
+          void touchPage(page.id)
+        }
+      }
+    } catch {
+      // a11y 检查失败不阻断走查主流程
+    }
+    return { specRows, elementRows, a11yRows, specToks }
   }
 
   // ===== 采集回传 → 保存双图 → 程序轨校验（Token / 元素清单 / 可选 a11y）→ AI 视觉走查 =====
@@ -880,7 +1299,11 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
         : await window.electronAPI.saveImage(dataUrlToBuffer(designDataUrl), 'png')
       const shotPath = await window.electronAPI.saveImage(dataUrlToBuffer(cap.screenshotDataUrl), 'png')
       for (const p of oldPaths) await window.electronAPI.deleteImage(p).catch(() => undefined)
-      await db.compareGroups.update(group.id, { designImagePath: designPath, screenshotPath: shotPath })
+      await db.compareGroups.update(group.id, {
+        designImagePath: designPath,
+        screenshotPath: shotPath,
+        shotViewportWidth: cap.viewport.width
+      })
       const lastRun = {
         designDataUrl,
         shotDataUrl: cap.screenshotDataUrl,
@@ -891,70 +1314,12 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
       }
       lastRunRef.current = lastRun
       walkRunCache.set(group.id, lastRun)
-      // ===== 程序轨：设计规范 Token 校验（只依赖页面 DOM 与绑定规范，先独立落库；AI 失败也不影响）=====
-      let specRows: Issue[] = []
-      let specToks: SpecCheckToken[] = []
-      try {
-        // 「设计 Token 合规校验」开关（自定义检查项）：关闭时跳过 Token 读取，规范校验与 AI prompt 规范摘要一并停用；
-        // 设计规范功能整体关闭（设置页「通用」）时同样跳过——自动走查只对比开发稿与设计稿，不做规范校验
-        const specCheckOn = checkOptionsRef.current.specCheck && cfg.specMenuEnabled !== false
-        if (specCheckOn) specToks = await loadProjectSpecTokens(page.projectId, page.platform)
-        if (specToks.length && cap.domRoot) {
-          const violations = checkSpec(cap.domRoot as StyleNode, specToks, cap.viewport, toleranceFromConfig(cfg))
-          if (violations.length) {
-            // 覆盖上一轮规范校验结果（程序生成行无人工确认态，状态随重跑重置）
-            const oldSpec = walkIssues.filter((i) => i.source === 'spec')
-            if (oldSpec.length) await db.issues.bulkDelete(oldSpec.map((i) => i.id))
-            specRows = violations.map(violationToIssue)
-            await db.issues.bulkAdd(specRows.map((r) => ({ ...r, groupId: group.id })))
-            void touchPage(page.id)
-          }
-        }
-      } catch {
-        // 规范校验失败不阻断走查主流程
-      }
-      // ===== 程序轨：元素清单一致性校验（图片加载失败 / 元素缺失 / 文案不一致）=====
-      let elementRows: Issue[] = []
-      try {
-        if (lastRun.designRoot && cap.domRoot) {
-          const findings = checkElements(
-            lastRun.designRoot as StyleNode,
-            cap.domRoot as StyleNode,
-            lastRun.frameSize ?? cap.viewport,
-            cap.viewport
-          )
-          // 「组件缺失」类识别易误判：受「组件存在性识别校验」开关控制（默认关闭），关闭时不产出该类发现
-          const kept = checkOptionsRef.current.componentCheck
-            ? findings
-            : findings.filter((f) => f.kind !== 'element-missing')
-          if (findings.length) {
-            // 覆盖上一轮元素清单结果（程序生成行无人工确认态，状态随重跑重置；旧行删除保持全量，不按开关过滤）
-            const oldElement = walkIssues.filter((i) => i.source === 'element')
-            if (oldElement.length) await db.issues.bulkDelete(oldElement.map((i) => i.id))
-            elementRows = kept.map(elementFindingToIssue)
-            await db.issues.bulkAdd(elementRows.map((r) => ({ ...r, groupId: group.id })))
-            void touchPage(page.id)
-          }
-        }
-      } catch {
-        // 元素清单校验失败不阻断走查主流程
-      }
-      // ===== 程序轨：无障碍 a11y 检查（默认关闭，自定义检查项中按需开启）=====
-      let a11yRows: Issue[] = []
-      try {
-        if (checkOptionsRef.current.a11y && cap.domRoot) {
-          const findings = checkA11y(cap.domRoot as StyleNode, cap.viewport)
-          if (findings.length) {
-            const oldA11y = walkIssues.filter((i) => i.source === 'a11y')
-            if (oldA11y.length) await db.issues.bulkDelete(oldA11y.map((i) => i.id))
-            a11yRows = findings.map(a11yFindingToIssue)
-            await db.issues.bulkAdd(a11yRows.map((r) => ({ ...r, groupId: group.id })))
-            void touchPage(page.id)
-          }
-        }
-      } catch {
-        // a11y 检查失败不阻断走查主流程
-      }
+      // 采集快照持久化（IndexedDB）：重启后拾取锚定 / 双图直识程序校验仍可用（失败静默）
+      void saveWalkSnapshot(group.id, { domRoot: cap.domRoot, designRoot, viewport: cap.viewport, frameSize })
+      // 重新走查已先清空旧标注，此处一般为空操作（兜底：未来采集路径若不清空标注即自动重锚定）
+      void reanchorPickIssues(cap)
+      // ===== 程序轨：Token / 元素清单 / a11y 三校验（与双图直识共用实现）=====
+      const { specRows, elementRows, a11yRows, specToks } = await runProgramChecks(lastRun, cfg)
       // AI 视觉走查：与「双图直识」（startWalk 组内双图已就位时，不重读 Figma / 不重采开发 URL）共用阶段函数
       await runAiVisual(lastRun, cfg, [...specRows, ...elementRows, ...a11yRows], specToks)
     } catch (err) {
@@ -1131,7 +1496,7 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
       const oldShot = group.screenshotPath
       const shotPath = await window.electronAPI.saveImage(dataUrlToBuffer(cap.screenshotDataUrl), 'png')
       if (oldShot && oldShot !== shotPath) await window.electronAPI.deleteImage(oldShot).catch(() => undefined)
-      await db.compareGroups.update(group.id, { screenshotPath: shotPath })
+      await db.compareGroups.update(group.id, { screenshotPath: shotPath, shotViewportWidth: cap.viewport.width })
       // 程序轨采集缓存同步更新（设计稿侧数据保持不变；重启后无缓存时以当前展示的设计稿兜底）
       const prev = lastRunRef.current
       const next = {
@@ -1144,6 +1509,16 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
       }
       lastRunRef.current = next
       walkRunCache.set(group.id, next)
+      // 重采后的新快照持久化（新截图与新 DOM 严格同源，重启后拾取锚定不失效）
+      void saveWalkSnapshot(group.id, {
+        domRoot: cap.domRoot,
+        designRoot: prev?.designRoot,
+        viewport: cap.viewport,
+        frameSize: prev?.frameSize
+      })
+      // 重采保留历史标注：换新截图后立即重锚定拾取标注，否则旧标注整体偏移（本路径是
+      // 重锚定的主生效场景，与完整重新走查的区别就是不清空标注）
+      void reanchorPickIssues(cap)
       // 走查进行中重采属"打断提示"：本次走查仍基于原开发截图，走查结束后需重新走查以应用新截图
       setMsg({ ok: true, text: runningRef.current ? t('shotRecapturedRunning') : t('recaptureDone') })
     } catch (err) {
@@ -1153,10 +1528,22 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
     }
   }
 
+  /** 手动入口统一退出拾取：同步复位引擎 overlay（picking/pickHold）+ 结束拾取脚本轮询。
+      只调 DevBrowser.cancelPick 不够——引擎 picking state 不复位会让网页视图层残留铺在截图
+      槽位上，与弹窗/采集画面叠加错乱。startPickElement 的轮询经 cancelled 分支收尾，其
+      finally 复位与本函数幂等 */
+  const exitPickMode = (): void => {
+    setPicking(false)
+    setPickHold(false)
+    devBrowserRef.current?.cancelPick()
+  }
+
   /** 重新采集开发截图入口：按页面加载状态选择直接采集 / 重载后由待采集 effect 接手（shot 模式）；
       识别中（running）也允许点击：页面就绪则直接采集，否则由待采集 effect 顺延到走查结束后采集 */
   const recaptureShot = (): void => {
     if (embedSending) return
+    // 拾取激活时先退出：overlay 立即收起，避免网页视图层残留与采集画面叠加
+    if (picking) exitPickMode()
     const devUrl = resolveDevUrl(group.devUrl ?? '')
     if (!devUrl) {
       setMsg({ ok: false, text: t('errNoDevUrl') })
@@ -1265,14 +1652,18 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
   /** 剩余等待时长 mm:ss */
   const fmtLeft = (s: number): string => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
 
-  // 模块级登录结果回调（页面切换后仍可达）：success → 恢复走查；closed → 终止等待
-  loginHandlerRef.current = (type) => {
-    if (!loginWaitRef.current) return
-    if (type === 'success') resumeAfterLogin()
-    else {
-      finishLoginWait()
-      probeRetryRef.current = false
-      setMsg({ ok: false, text: t('loginClosed') })
+  // 模块级登录结果回调（页面切换后仍可达）：success → 恢复走查；closed → 终止等待。
+  // 仅「本引擎正处于登录等待」时接管模块级回传：工作台按组保活多面板共存，
+  // 其它面板重渲染不得抢占归属（否则登录结果路由到错误引擎，等待横幅卡死）
+  if (loginWaitRef.current) {
+    loginHandlerRef.current = (type) => {
+      if (!loginWaitRef.current) return
+      if (type === 'success') resumeAfterLogin()
+      else {
+        finishLoginWait()
+        probeRetryRef.current = false
+        setMsg({ ok: false, text: t('loginClosed') })
+      }
     }
   }
 
@@ -1363,14 +1754,18 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
   }
 
   /** 开发画布槽位测量：拾取模式把同一 webview 实例 overlay 到宿主截图画布槽位上，需跟随布局
-   *  变化（窗口缩放/面板滚动/兄弟面板伸缩）实时同步该区域的视口矩形。ResizeObserver 管尺寸、
-   *  window scroll（capture 捕获所有滚动容器）+ resize 管位移，统一 rAF 合帧后测量 */
+   *  变化（窗口缩放/面板滚动/兄弟面板伸缩/画布缩放/截图重采）实时同步该区域的视口矩形。
+   *  测量目标优先取槽位内的开发截图 img 元素矩形（已含 zoom 缩放与居中偏移），拾取覆盖层
+   *  与截图/设计稿逐像素重合、尺寸一致；无图（空态/采集态）时回退槽位容器矩形。
+   *  ResizeObserver 管尺寸（容器与 img 分别观察）、window scroll（capture 捕获所有滚动容器）
+   *  + resize 管位移，统一 rAF 合帧后测量 */
   useEffect(() => {
     const el = shotSlotRef.current
     if (!el) return
     let raf = 0
     const measure = (): void => {
-      const r = el.getBoundingClientRect()
+      const img = el.querySelector('.img-wrap img')
+      const r = (img ?? el).getBoundingClientRect()
       setWebSlotRect({ left: r.left, top: r.top, width: r.width, height: r.height })
     }
     const schedule = (): void => {
@@ -1383,6 +1778,8 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
     measure()
     const ro = new ResizeObserver(schedule)
     ro.observe(el)
+    const img = el.querySelector('.img-wrap img')
+    if (img) ro.observe(img)
     window.addEventListener('scroll', schedule, true)
     window.addEventListener('resize', schedule)
     return () => {
@@ -1391,89 +1788,238 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
       window.removeEventListener('resize', schedule)
       if (raf) cancelAnimationFrame(raf)
     }
-  }, [shotSlotRef])
+    // zoom（画布缩放改变 img 显示尺寸）与 walkShotUrl（重采换图改变纵横比）变化时重测
+  }, [shotSlotRef, zoom, walkShotUrl])
 
   /** 网页视图激活：仅元素拾取模式——同一 webview 实例 overlay 到宿主截图画布槽位上供点选；
    *  采集/走查强制回隐匿几何（displayScale 回 stageScale），保证截图链路视口与旧版逐像素一致 */
   const webViewActive = picking
 
-  /** 拾取视图缩放：guest 布局宽保持采集基准宽，按槽位可视宽换算显示比例（拾取坐标以 docRect
-   *  文档 px 归一化落库，与显示比例无关）。无测量时回退 stageScale */
+  /** 拾取视图缩放：guest 布局宽保持设计基准宽。槽位矩形已是开发截图 img 的显示矩形
+   *  （自带宿主画布 zoom 与居中偏移），显示比例 = img 显示宽 / 基准宽，拾取视图与截图/
+   *  设计稿同宽同位，开关切换前后视觉一致（拾取坐标以 docRect 文档 px 归一化落库，与
+   *  显示比例无关）。无测量时回退 stageScale */
   const webFitScale = useMemo(() => {
     if (!webSlotRect) return stageScale
     const s = webSlotRect.width / stageVp.width
-    return Math.max(Math.min(s, 3), 0.05)
+    return Math.max(Math.min(s, 9), 0.05)
   }, [webSlotRect, stageVp, stageScale])
-
-  /** 网页视图 guest 视口：布局宽固定为采集基准宽（与截图坐标系一致，不改布局），布局高按
-   *  槽位显示高反推（槽位高 ÷ webFitScale）→ webview 元素表面恰好铺满槽位（元素高 =
-   *  guest 视口高 × webFitScale = 槽位高，底部不再露出画板底色）；采集/走查回隐匿几何时
-   *  回 stageVp，截图链路零改动 */
-  const webViewVp = useMemo(
-    () =>
-      webViewActive && webSlotRect && webFitScale > 0
-        ? { width: stageVp.width, height: webSlotRect.height / webFitScale }
-        : stageVp,
-    [webViewActive, webSlotRect, webFitScale, stageVp]
-  )
+  /** 回显/页面内容的统一显示标尺：webview 实际渲染 zoom 有 Chromium 下限钳制
+   *  （displayScale < 0.25 时 guest 仍按 0.25 渲染、元素超出舞台被裁切），
+   *  回显框必须用同一标尺，否则缩小画布进入钳制区间后标注与页面元素错位 */
+  const pickDispScale = Math.max(webFitScale, MIN_GUEST_ZOOM)
 
   /** 采集开始时强制中止拾取：webview 即将回隐匿几何，页内点击不再可达 */
   useEffect(() => {
     if (embedSending) devBrowserRef.current?.cancelPick()
   }, [embedSending])
 
-  /** 元素拾取：hover 高亮 → 点击取元素载荷。docRect 为 guest 文档 px（布局自校正保证
-   *  guest innerWidth == 采集基准宽，与开发截图逻辑坐标系一致），按截图视口宽/整页高
-   *  归一化落库为问题标注（source='manual' + elementSource='picker'，imgSet='walk'，
-   *  与主画布走查轨合流展示），交宿主打开编辑弹窗补充说明 */
+  /** 元素拾取（连续模式）：hover 高亮 → 点击取元素载荷，落库后弹编辑框补充说明，弹窗关闭
+   *  （保存/取消/删除）自动恢复拾取等待下一次点击；ESC（页内或宿主兜底）或再次点击拾取按钮
+   *  退出。docRect 为 guest 文档 px（布局自校正保证 guest innerWidth == 采集基准宽，与开发
+   *  截图逻辑坐标系一致），按截图视口宽/整页高归一化落库为问题标注（source='manual' +
+   *  elementSource='picker'，imgSet='walk'，与主画布走查轨合流展示） */
   const startPickElement = async (): Promise<void> => {
-    const dev = devBrowserRef.current
+    // let 而非 const：setPickBasisW 触发重渲染后 handle 重建（闭包 viewport 更新），校准前重取
+    let dev = devBrowserRef.current
     if (!dev || embedSending) return
     setPicking(true)
     try {
-      const out = await dev.startPick()
-      if (out.status === 'picked') {
+      let saved = 0
+      // 采集缓存恢复：重启后内存失效时从持久化快照回填 lastRunRef（快照与截图同源），
+      // 拾取锚定与归一化基准在重启后继续精确；无快照（旧数据未存档）时维持原回退链
+      await ensureWalkCache()
+      // ===== 尺寸三统一：拾取态页面 = 开发截图采集 = 设计稿基准，全部使用 stageVp =====
+      // 拾取校验基准 = stageVp.width（与拾取视口/校准目标同源，校验必过）。zoom 与 webview
+      // 元素尺寸的更新链路存在亚秒级错配窗口，入口校准通过后仍可能在此窗口内拾取（实测
+      // innerWidth 可瞬时至基准 2 倍），由拾取脚本在同一 tick 内兜底拒存
+      const basisW = stageVp.width
+      // 截图侧布局宽：采集时刻真实布局宽。统一基准下若历史截图按旧基准采集（shotViewportWidth
+      // ≠ stageVp.width，如 1924≠1920）或快照/截图缺失，坐标系与拾取视口不同源——先自动重采
+      // 对齐（拾取态视口 = stageVp 下 boost 采集），让截图/快照/活页三者同基准；重采失败才提示
+      let shotBasisW =
+        group.shotViewportWidth && group.shotViewportWidth > 0 ? group.shotViewportWidth : basisW
+      // 拾取会话内的开发截图（dataUrl）：拾取校验发现内容漂移时自动重采并刷新此变量，
+      // 本条与后续拾取的内容校验/坐标归一化全部切到新截图（walkShotUrl 为 state 只读快照）
+      let shotUrlNow = walkShotUrl
+      // 当前截图磁盘路径（group 为渲染闭包快照，多次重采时用它跟踪最新路径再清理旧图）
+      let currentShotPath = group.screenshotPath
+      // 自动整页重采（stageVp 视口下 boost 采集）：替换截图/程序轨缓存/DOM 快照/截图侧记录，
+      // 新截图与拾取视口、设计稿基准严格同源。返回是否成功
+      const doRecapture = async (): Promise<boolean> => {
+        try {
+          const cap = await devBrowserRef.current?.runCapture(true, captureTargetHeight)
+          if (!cap) return false
+          const shotPath = await window.electronAPI.saveImage(
+            dataUrlToBuffer(cap.screenshotDataUrl),
+            'png'
+          )
+          if (currentShotPath && currentShotPath !== shotPath)
+            await window.electronAPI.deleteImage(currentShotPath).catch(() => undefined)
+          currentShotPath = shotPath
+          await db.compareGroups.update(group.id, {
+            screenshotPath: shotPath,
+            shotViewportWidth: cap.viewport.width
+          })
+          // 程序轨采集缓存同步更新（设计稿侧数据保持不变），后续拾取校验与新截图比对
+          const prev = lastRunRef.current
+          const next = {
+            designDataUrl: prev?.designDataUrl ?? walkDesignUrl ?? '',
+            shotDataUrl: cap.screenshotDataUrl,
+            designRoot: prev?.designRoot,
+            domRoot: cap.domRoot,
+            viewport: cap.viewport,
+            frameSize: prev?.frameSize
+          }
+          lastRunRef.current = next
+          walkRunCache.set(group.id, next)
+          // 新快照持久化（新截图与新 DOM 严格同源），重启后锚定/归一化继续可用
+          void saveWalkSnapshot(group.id, {
+            domRoot: cap.domRoot,
+            designRoot: prev?.designRoot,
+            viewport: cap.viewport,
+            frameSize: prev?.frameSize
+          })
+          shotUrlNow = cap.screenshotDataUrl
+          setWalkShotUrl(cap.screenshotDataUrl)
+          shotBasisW = cap.viewport.width > 0 ? cap.viewport.width : shotBasisW
+          return true
+        } catch {
+          return false
+        }
+      }
+      // 统一基准重采判定：快照缺失 / 截图侧记录宽 ≠ 基准 / 快照视口宽 ≠ 基准（任一），
+      // 说明现有截图/快照与拾取视口不同坐标系（历史遗留或动态漂移），拾取坐标直落库必偏；
+      // 重采一次全部刷新到 stageVp 基准，之后锚定/归一化/校验全程同源。无截图时不重采
+      // （拾取坐标以拾取时刻文档为真源直落库）
+      const snapW = lastRunRef.current?.viewport?.width ?? 0
+      const basisMismatch =
+        !lastRunRef.current?.domRoot ||
+        (shotBasisW > 0 && Math.abs(shotBasisW - basisW) > 2) ||
+        (snapW > 0 && Math.abs(snapW - basisW) > 2)
+      if (basisMismatch && shotUrlNow) {
+        const ok = await doRecapture()
+        if (!ok) setMsg({ ok: false, text: t('pickStaleShot') })
+      }
+      // 拾取门禁：docRect 与截图坐标系一致的前提是 guest 布局宽 == 采集基准宽。dom-ready 时
+      // 的一次性自校正可能未收敛（慢样式/懒加载）且失败后不再重试，布局停在错误宽度会让
+      // 所有拾取标注整体偏移（历史上 1884≠1920 的偏移事故即此根因），拾取前强制重校准；
+      // 重取 handle 确保闭包 viewport 是当前渲染值
+      dev = devBrowserRef.current ?? dev
+      const calibrated = await dev.recalibrate()
+      if (!calibrated) {
+        setPicking(false)
+        setMsg({ ok: false, text: t('pickCalibFailed') })
+        return
+      }
+      let contentDiffSeen = false
+      for (;;) {
+        const out = await dev.startPick(basisW)
+        if (out.status !== 'picked') {
+          if (out.status === 'mismatch') {
+            // 布局失配且页内等待收敛（≤600ms）后仍未对齐：拒存、留在拾取模式让用户直接重试
+            setMsg({
+              ok: false,
+              text: t('pickMismatch', {
+                actual: Math.round(out.innerWidth),
+                expected: Math.round(basisW)
+              })
+            })
+            continue
+          }
+          if (out.status === 'navigated') {
+            setMsg({ ok: false, text: t('pickNavAborted') })
+          } else if (contentDiffSeen) {
+            // 退出时保留内容漂移警告：成功提示（「已保存 N 个」）不得覆盖它——
+            // 此前警告只存留在状态条且被退出消息顶掉，用户全程看不到漂移风险
+            setMsg({ ok: false, text: t('pickContentDiff') })
+          } else {
+            setMsg({ ok: true, text: saved > 0 ? t('pickDone', { count: saved }) : t('pickCancelled') })
+          }
+          break
+        }
         const el = out.element
         // 归一化基准兜底链（采集缓存重启后失效 / 手动上传设计稿无 Figma 尺寸时也允许拾取，
-        // 落库坐标以拾取时刻文档为真源）：宽 = 采集视口 → Figma 画板宽 → 拾取时刻文档宽
-        // （= guest 布局宽 = 采集基准宽）→ stageVp；高 = 采集整页高 → 截图像素反推文档高 →
-        // 拾取时刻文档高 → 元素底部。高度分母必须是「截图覆盖的文档高」：docSize 为拾取
-        // 时刻文档实际总高，懒加载/动态内容下 ≠ 截图覆盖高，用它归一化标注会整体偏移
+        // 落库坐标以拾取时刻文档为真源）：宽 = 截图侧布局宽（会话内重采后已刷新，与当前
+        // 截图严格同源；group 是渲染闭包快照，重采落库后其 shotViewportWidth 仍是旧值，
+        // 必须用 shotBasisW）→ 采集缓存视口 → Figma 画板宽 → 拾取时刻文档宽 → stageVp；
+        // 高 = 截图覆盖高（shotDocH 截图像素反推）→ 采集整页高 → 拾取时刻文档高 → 元素底部。
+        // 高度分母必须是「截图覆盖的文档高」：docSize 为拾取时刻文档实际总高，懒加载/动态
+        // 内容下 ≠ 截图覆盖高，用它归一化标注会整体偏移
         const vp = lastRunRef.current?.viewport
+        // 归一化分母与锚定宽同源（截图侧记录优先）：截图覆盖文档高的换算（shotDocH）也按
+        // 截图布局宽映射，分母错一格整体坐标都会系统性偏移
         const vpW =
-          vp?.width ??
+          (shotBasisW > 0 ? shotBasisW : vp?.width) ??
           ((figmaWidth && figmaWidth > 0 ? figmaWidth : 0) || el.docSize?.width || stageVp.width)
-        // 截图像素反推：整页截图像素宽 = 采集基准宽 × 像素密度（dpr×zoom），像素高同理
-        // → 覆盖文档高 = 图像素高 × 基准宽 ÷ 图像素宽（采集缓存失效时的截图真源兜底）
-        const shotDocH = walkShotUrl
+        // 拾取坐标取值：优先「采集时刻 DOM 快照」（与开发截图同一次采集、同一文档坐标系）。
+        // 动态站点拾取时活页已相对截图重排（deepseek 实测公告条增删导致全页 ±64px 位移），
+        // 活页 docRect 落到截图上必然偏移（此前标注偏移的根因）；快照节点坐标与截图严格
+        // 同源，命中即精确对齐。未命中（快照缺失的旧数据 / 元素是采集后才出现的）回落活页 docRect
+        const domRoot = lastRunRef.current?.domRoot
+        const snapRect = domRoot
+          ? matchSnapshotRect(domRoot, el.tag, el.docRect, el.label || el.text || '')
+          : null
+        // 内容一致性校验：快照命中时标注已锚定截图内容，活页再怎么漂移都不构成本条偏移，
+        // 不提示不重采；仅在未命中时校验，确已漂移则自动整页重采（元素不在截图中，换新截图
+        // 是让标注落对的唯一方式）并持久化（截图文件/shotViewportWidth/程序轨缓存/画布预览）。
+        // 无截图/抓帧失败视为校验不可用，不触发
+        let contentDiff = false
+        if (shotUrlNow && !snapRect) {
+          const frameUrl = await dev.captureFrame()
+          if (frameUrl) {
+            contentDiff = !(await verifyPickContent(shotUrlNow, frameUrl, shotBasisW, el, basisW))
+            if (contentDiff) contentDiffSeen = true
+          }
+        }
+        let recaptured = false
+        if (contentDiff) {
+          // 自动重采复用入口闭包（doRecapture）；失败保留 contentDiff/contentDiffSeen，
+          // 按原链路落库原坐标并提示内容漂移
+          recaptured = await doRecapture()
+          if (recaptured) {
+            contentDiff = false
+            contentDiffSeen = false
+          }
+        }
+        // 截图像素反推：整页截图像素宽 = 截图布局宽（shotViewportWidth）× 像素密度（dpr×zoom），
+        // 像素高同理 → 覆盖文档高 = 图像素高 × 截图布局宽 ÷ 图像素宽（采集缓存失效时的真源兜底）；
+        // 置于自动重采之后读取——重采成功时 shotUrlNow/shotBasisW 已刷新，此处即新截图覆盖高
+        const shotDocH = shotUrlNow
           ? await new Promise<number>((resolve) => {
               const img = new Image()
               img.onload = () =>
-                resolve(img.naturalWidth > 0 ? (img.naturalHeight * stageVp.width) / img.naturalWidth : 0)
+                resolve(img.naturalWidth > 0 ? (img.naturalHeight * shotBasisW) / img.naturalWidth : 0)
               img.onerror = () => resolve(0)
-              img.src = walkShotUrl
+              img.src = shotUrlNow
             })
           : 0
-        const vpH = vp?.height || shotDocH || el.docSize?.height || el.docRect.top + el.docRect.height
+        // 高度归一化基准：整页拼接截图实际覆盖的文档高优先（shotDocH 由截图像素反推，含背景
+        // 填充到设计高度的部分）。采集视口高（vp.height）只是滚动切片的单屏高，≠ 拼接图覆盖
+        // 高——用它除会整体放大 y 坐标（标注系统性下移），此前拾取标注偏下即此根因；
+        // 自动重采成功时此处读到的就是新截图的覆盖高，y 与新截图内容严格对齐
+        const vpH = shotDocH || vp?.height || el.docSize?.height || el.docRect.top + el.docRect.height
         const cl01 = (v: number): number => Math.max(0, Math.min(1, v))
         const text = el.label || el.text || '—'
-        // 坐标一致性校验：拾取时刻文档尺寸 vs 采集视口（docSize 为拾取时刻原子快照，旧载荷缺失则跳过）。
-        // 不阻断落库——docRect 是拾取时刻真源，仅以警告提示可能的坐标偏差
+        // 坐标一致性校验：仅查横向（宽度超基准 = 布局真偏移）。纵向不再比较——拾取时刻 live
+        // 内容高与截图覆盖高不等是常态（懒加载/背景填充），y 已按截图覆盖高归一化不因此偏移
         const ds = el.docSize
-        let drift: 'drift' | 'wide' | null = null
-        if (ds) {
-          if (Math.abs(ds.height - vpH) > 2) drift = 'drift'
-          else if (ds.width > vpW + 2 || el.docRect.left + el.docRect.width > vpW + 2) drift = 'wide'
-        }
+        const driftWide = !!ds && (ds.width > vpW + 2 || el.docRect.left + el.docRect.width > vpW + 2)
+        // 拾取中布局宽度漂移（入口已校准，此为会话中途再漂移的兜底提示）
+        const driftLayout = !!ds && Math.abs(ds.width - vpW) > 3
+        // 落库矩形：快照命中用快照坐标（与截图同源），否则活页 docRect（重采兜底时与新截图同源）
+        const rect = snapRect
+          ? { left: snapRect.x, top: snapRect.y, width: snapRect.width, height: snapRect.height }
+          : el.docRect
         const issue: Issue = {
           id: genId(),
           pageId: page.id,
           groupId: group.id,
           targetImage: 'screenshot',
-          x: cl01(el.docRect.left / vpW),
-          y: cl01(el.docRect.top / vpH),
-          width: cl01(el.docRect.width / vpW),
-          height: cl01(el.docRect.height / vpH),
+          x: cl01(rect.left / vpW),
+          y: cl01(rect.top / vpH),
+          width: cl01(rect.width / vpW),
+          height: cl01(rect.height / vpH),
           shape: 'rect',
           description: t('pickDesc', { tag: el.tag, text }),
           severity: 'minor',
@@ -1487,18 +2033,34 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
         }
         await db.issues.add(issue)
         void touchPage(page.id)
-        onEditIssue(issue)
+        saved++
+        // 弹编辑框补充说明：弹窗打开期间 overlay 让位（pickHold），关闭后自动恢复拾取继续下一个；
+        // 恢复时提示进度与退出方式（坐标偏差警告优先于常规提示）
+        if (onEditIssueWait) {
+          setPickHold(true)
+          try {
+            await onEditIssueWait(issue)
+          } finally {
+            setPickHold(false)
+          }
+          // 弹窗「取消」语义 = 丢弃刚落的临时标注（宿主侧已删除，且删除完成后才关闭弹窗）：
+          // 复查存在性校正 saved，避免「已保存 N 个」把被取消的也计入
+          const stillThere = await db.issues.get(issue.id)
+          if (!stillThere) saved--
+        } else {
+          onEditIssue(issue)
+        }
         setMsg(
-          drift === 'drift'
-            ? { ok: false, text: t('pickDrift', { px: Math.round(Math.abs((ds?.height ?? 0) - vpH)) }) }
-            : drift === 'wide'
+          driftLayout
+            ? { ok: false, text: t('pickDriftLayout') }
+            : driftWide
               ? { ok: false, text: t('pickDriftWide') }
-              : { ok: true, text: t('pickSaved', { tag: el.tag, text }) }
+              : contentDiff
+                ? { ok: false, text: t('pickContentDiff') }
+                : recaptured
+                  ? { ok: true, text: t('pickAutoRecaptured') }
+                  : { ok: true, text: t('pickSavedCount', { count: saved }) }
         )
-      } else if (out.status === 'navigated') {
-        setMsg({ ok: false, text: t('pickNavAborted') })
-      } else {
-        setMsg({ ok: true, text: t('pickCancelled') })
       }
     } catch (e) {
       setMsg({ ok: false, text: e instanceof Error ? e.message : String(e) })
@@ -1534,7 +2096,9 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
     openAdvanced: () => setTolOpen(true),
     recaptureShot,
     startWalk: () => void startWalk(),
-    startPickElement: () => void startPickElement()
+    startPickElement: () => void startPickElement(),
+    cancelPickElement: () => devBrowserRef.current?.cancelPick(),
+    exitPickMode: () => exitPickMode()
   }))
 
   return (
@@ -1545,6 +2109,7 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
           （webview DOM 节点不可 reparent，reparent 会触发重载，故只改容器定位/可见性）；
           采集进行中强制回隐匿几何，保证截图视口与旧版逐像素一致 */}
       <div
+        className="auto-walk-pick-overlay"
         aria-hidden={!webViewActive}
         style={
           webViewActive && webSlotRect
@@ -1555,8 +2120,10 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
                 width: webSlotRect.width,
                 height: webSlotRect.height,
                 opacity: 1,
-                pointerEvents: 'auto',
-                zIndex: 500,
+                // 拾取标注的编辑弹窗打开期间（pickHold）：点击让位给 modal-mask（弹窗可正常交互），
+                // 层级压到 mask（--z-overlay:100）之下避免遮住弹窗；弹窗关闭恢复拾取态
+                pointerEvents: pickHold ? 'none' : 'auto',
+                zIndex: pickHold ? 90 : 500,
                 overflow: 'hidden',
                 background: 'var(--card-bg)'
               }
@@ -1574,11 +2141,17 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
               }
         }
       >
+        {/* 拾取底图：回显当前开发截图，补满 live webview 视口高（一屏）之外的整页区域——
+            原先该区域为容器底色留白；底图与宿主画布同一张截图，拾取开关切换前后视觉一致 */}
+        {webViewActive && walkShotUrl !== '' && (
+          <img className="auto-walk-pick-backdrop" src={walkShotUrl} alt="" draggable={false} />
+        )}
         <DevBrowser
           ref={devBrowserRef}
           url={loadedUrl}
-          viewport={webViewVp}
+          viewport={stageVp}
           displayScale={webViewActive ? webFitScale : stageScale}
+          alignStart={webViewActive}
           interactive={webViewActive}
           hideBar
           hideScrollbar
@@ -1590,6 +2163,63 @@ const GroupWalkEngine = forwardRef<GroupWalkEngineHandle, GroupWalkEngineProps>(
             setPageLoaded(!loading)
           }}
         />
+        {/* 拾取期间回显已拾取标注：优先锚定 live 页面——拾取落库时存了活页 docRect（文档
+            坐标，与当前渲染的网页同布局），直接 × 显示比例并与 guest 实时滚动合成，与页面
+            元素逐像素对齐。拾取视口高按槽位折算、与截图的采集视口高可能不同（100vh/吸底类
+            布局差），用落库坐标（截图/快照坐标系）回显会整体偏移（实测：拾取中偏、退出拾取
+            后画布标注却准——因为退出后画布显示截图 + 落库坐标，两者同源）。两个场景各自锚定
+            各自坐标系：拾取中锚 live、退出后锚截图。旧数据无 element 快照时回落落库坐标公式
+            （横轴「归一化 × stageVp.width」换算文档 px，与页面同一标尺）；pointerEvents none 不挡
+            拾取点击，pickHold 时随覆盖层整体让位；序号与画布标注编号一致便于对照 */}
+        {webViewActive &&
+          webSlotRect &&
+          pickMarks.map(({ issue: mi, num }) => {
+            const dr = mi.element?.docRect
+            const boxH = dr
+              ? dr.height * pickDispScale
+              : mi.height * (shotDocH || stageVp.height) * pickDispScale
+            const topPx = dr
+              ? (dr.top - pickScrollY) * pickDispScale
+              : mi.y * shotDocH * pickDispScale - pickScrollY * pickDispScale
+            const leftPx = dr ? dr.left * pickDispScale : mi.x * stageVp.width * pickDispScale
+            const widthPx = dr ? dr.width * pickDispScale : mi.width * stageVp.width * pickDispScale
+            return (
+              <div
+                key={mi.id}
+                style={{
+                  position: 'absolute',
+                  left: leftPx,
+                  top: topPx,
+                  width: widthPx,
+                  height: boxH,
+                  border: '2px solid var(--warning)',
+                  background: 'rgba(245, 158, 11, 0.10)',
+                  borderRadius: 3,
+                  pointerEvents: 'none',
+                  zIndex: 2
+                }}
+              >
+                <span
+                  style={{
+                    position: 'absolute',
+                    top: -9,
+                    left: -2,
+                    minWidth: 16,
+                    padding: '0 4px',
+                    borderRadius: 3,
+                    background: 'var(--warning)',
+                    color: '#fff',
+                    fontSize: 11,
+                    lineHeight: '17px',
+                    fontWeight: 600,
+                    textAlign: 'center'
+                  }}
+                >
+                  {num}
+                </span>
+              </div>
+            )
+          })}
       </div>
       {/* 消息通知与登录等待横幅（正在采集/采集完成/错误提示/登录倒计时）：经 Portal 渲染到 CompareWorkbench 工具行消息槽（「展开设置」按钮左侧），不再单独占一行 */}
       {(msg || loginWait) && msgSlot && createPortal(

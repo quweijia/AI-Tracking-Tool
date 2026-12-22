@@ -70,6 +70,8 @@ export interface Folder extends SoftDeleteFields {
   projectId: string
   /** 父文件夹 id（缺省为项目根级） */
   parentId?: string
+  /** 所属端分类（项目详情页按端分组的一级归属；缺省为旧数据，运行时归一化到项目第一个端） */
+  platform?: Platform
   name: string
   /** 文件夹 icon（预设 key，见 components/FolderIcon） */
   icon?: string
@@ -126,6 +128,9 @@ export interface CompareGroup extends SoftDeleteFields {
   designImagePath?: string
   /** 本组开发截图（本地相对路径），缺省组迁移时复制页面字段 */
   screenshotPath?: string
+  /** 开发截图的采集逻辑宽（CSS px = 采集视口宽）：截图按设备像素比落盘（Retina 为 2x 高清帧），
+   *  画布测量与 AI 测量换算需要它把物理像素换回逻辑尺寸；手动上传本地图时清空（按图物理像素测量） */
+  shotViewportWidth?: number
   /** 本组 Figma 画板链接（建组时复制页面字段，走查后写回更新） */
   figmaUrl?: string
   /** 本组开发页面链接（建组时复制页面字段，走查后写回更新） */
@@ -491,7 +496,7 @@ export async function aiAnnotationsToIssues(
   annotations: AIAnnotationCandidate[],
   designDataUrl: string,
   shotDataUrl: string,
-  opts: { imgSet?: 'manual' | 'walk'; startAt?: number; source?: IssueSource; regionId?: string } = {}
+  opts: { imgSet?: 'manual' | 'walk'; startAt?: number; source?: IssueSource; regionId?: string; shotLogicalWidth?: number } = {}
 ): Promise<Issue[]> {
   const [designCanvas, shotCanvas] = await Promise.all([loadAiCanvas(designDataUrl), loadAiCanvas(shotDataUrl)])
   const startAt = opts.startAt ?? Date.now()
@@ -521,7 +526,10 @@ export async function aiAnnotationsToIssues(
       createdAt: startAt + idx
     }
     if (a.shape === 'measure' && own) {
-      row.measureValue = `${Math.round(Math.hypot(a.width * own.width, a.height * own.height))}px`
+      // 逻辑 px 换算：开发截图按设备像素比落盘（shotLogicalWidth 提供时把物理像素换回
+      // CSS px），设计稿 PNG 原生 1x 与未提供逻辑宽的截图均按图片物理像素
+      const logicalWidth = a.targetImage === 'screenshot' && opts.shotLogicalWidth ? opts.shotLogicalWidth : own.width
+      row.measureValue = `${Math.round(Math.hypot(a.width * own.width, a.height * own.height) * (own.width / logicalWidth))}px`
     }
     if (a.shape === 'picker') {
       row.sampleA = sampleAiHex(designCanvas, a.x, a.y)
@@ -734,17 +742,19 @@ export const SHAPE_LABELS: Record<AnnotationShape, string> = {
   picker: '吸色'
 }
 
-/** 标注自定义颜色预设（value 为空 = 按严重度自动着色） */
+/** 标注自定义颜色预设（value 为空 = 按严重度自动着色；不含绿色——绿色为「已修复」状态专用色） */
 export const ANNOTATION_COLORS: { value: string; label: string }[] = [
   { value: '', label: '按严重度' },
   { value: '#ef4444', label: '红色' },
   { value: '#f59e0b', label: '橙色' },
   { value: '#2563eb', label: '蓝色' },
-  { value: '#16a34a', label: '绿色' },
   { value: '#9333ea', label: '紫色' },
   { value: '#ffffff', label: '白色' },
   { value: '#000000', label: '黑色' }
 ]
+
+/** 「已修复」状态专用绿色（画布/清单/报告统一使用，不从色板选择） */
+export const FIXED_COLOR = '#16a34a'
 
 /**
  * 刷新页面的最后修改时间（标注/状态等变更时调用），
@@ -768,6 +778,35 @@ async function migrateCategories(): Promise<void> {
   }
 }
 void migrateCategories()
+
+/** 存量脏数据回填：页面级双图/链接 = 首组内容（与新建/编辑页保存口径一致）。
+ *  v10 多组对比早期，工作台内的组更新（Figma 读取/本地重传/采集成功）只写组记录、
+ *  不同步页面级字段，封面（网格/文件夹卡/最近访问）因此停留在旧图或「暂无设计稿」。
+ *  工作台 effect 只覆盖修复后的新增变化，这里启动时批量修复既有脏数据：
+ *  字段与首组一致才覆盖，有实际差异才写入，避免每次启动刷新「编辑于」时间 */
+async function syncPageLevelFromFirstGroup(): Promise<void> {
+  try {
+    const [pages, groups] = await Promise.all([db.pages.toArray(), db.compareGroups.toArray()])
+    for (const page of pages) {
+      if (page.deletedAt) continue
+      const first = groups
+        .filter((g) => g.pageId === page.id && !g.deletedAt)
+        .sort((a, b) => a.createdAt - b.createdAt)[0]
+      if (!first) continue
+      const patch: Record<string, unknown> = {}
+      if (first.designImagePath && page.designImagePath !== first.designImagePath)
+        patch.designImagePath = first.designImagePath
+      if (first.screenshotPath && page.screenshotPath !== first.screenshotPath)
+        patch.screenshotPath = first.screenshotPath
+      if (first.figmaUrl && page.figmaUrl !== first.figmaUrl) patch.figmaUrl = first.figmaUrl
+      if (first.devUrl && page.devUrl !== first.devUrl) patch.devUrl = first.devUrl
+      if (Object.keys(patch).length) await db.pages.update(page.id, { ...patch, updatedAt: Date.now() })
+    }
+  } catch {
+    // 修复失败下次启动重试，不阻塞主流程
+  }
+}
+void syncPageLevelFromFirstGroup()
 
 /** 预置端分类（platformKey → 默认名，与 PLATFORM_LABELS 一致；界面展示时 builtin 分类走 i18n label） */
 const BUILTIN_SPEC_CATEGORIES: { name: string; platformKey: Platform }[] = [
@@ -869,6 +908,48 @@ export async function deleteFolderCascade(folderId: string): Promise<void> {
   const pages = await db.pages.where('folderId').anyOf(allIds).toArray()
   await deletePagesCascade(pages.map((p) => p.id))
   await db.folders.bulkDelete(allIds)
+}
+
+/**
+ * 归一化项目内文件夹的端归属：把 platform 缺省的旧数据文件夹归入项目声明的第一个端。
+ * 幂等（重复调用无副作用），进入项目详情 / 新建走查页时调用，保证按端分组查询完整。
+ */
+export async function ensureFolderPlatforms(projectId: string): Promise<void> {
+  const proj = await db.projects.get(projectId)
+  if (!proj) return
+  const firstPlat = platformList(proj.platform)[0]
+  if (!firstPlat) return
+  const stale = await db.folders.where('projectId').equals(projectId).filter((f) => !f.platform).toArray()
+  if (!stale.length) return
+  await db.folders.bulkPut(stale.map((f) => ({ ...f, platform: firstPlat })))
+}
+
+/** BFS 收集文件夹全部子孙 id（防环，与 deleteFolderCascade 同套路） */
+export async function collectFolderDescendantIds(folderId: string): Promise<string[]> {
+  const allIds: string[] = []
+  const seen = new Set<string>([folderId])
+  let frontier = [folderId]
+  while (frontier.length) {
+    allIds.push(...frontier)
+    const children = await db.folders
+      .where('parentId')
+      .anyOf(frontier)
+      .filter((f) => !seen.has(f.id))
+      .toArray()
+    frontier = children.map((f) => f.id)
+    frontier.forEach((id) => seen.add(id))
+  }
+  return allIds
+}
+
+/**
+ * 文件夹跨端迁移：更新该文件夹及其全部子孙文件夹的端归属（子文件夹跟随顶层祖先所在端，
+ * 保持「端 → 文件夹树」的包含关系成立）。页面自带 platform 字段不跟随（其端仅决定根级归属与规范取用）。
+ */
+export async function setFolderPlatformCascade(folderId: string, platform: Platform): Promise<void> {
+  const ids = await collectFolderDescendantIds(folderId)
+  const rows = (await db.folders.bulkGet(ids)).filter((f): f is Folder => !!f)
+  await db.folders.bulkPut(rows.map((f) => ({ ...f, platform })))
 }
 
 /** ───────────── 软删除（回收站）：仅打标记隐藏，记录、标注与磁盘文件一律保留 ───────────── */
@@ -1614,11 +1695,12 @@ export async function restoreWalkGroups(ids: string[]): Promise<TrashOpResult> {
   return res
 }
 
-/** 彻底删除回收站内页面：物理清理磁盘图片（原图/截图/复验图/附件），
- *  移除导出记录（HTML 文件移入废纸篓可恢复），删除问题、访问记录与页面记录。仅处理已软删记录 */
-async function purgeWalkPages(pageIds: string[]): Promise<number> {
+/** 彻底删除页面：物理清理磁盘图片（原图/截图/复验图/附件），移除导出记录（HTML 文件直接物理删除，
+ *  不进废纸篓），删除问题、访问记录与页面记录。allowLive=false 仅处理已软删记录（回收站），
+ *  true 放行未软删记录（删除弹窗「彻底删除」） */
+async function purgeWalkPages(pageIds: string[], allowLive = false): Promise<number> {
   const pages = (await db.pages.bulkGet(pageIds)).filter(
-    (p): p is WalkthroughPage => !!p && !!p.deletedAt
+    (p): p is WalkthroughPage => !!p && (allowLive || !!p.deletedAt)
   )
   if (!pages.length) return 0
   const ids = pages.map((p) => p.id)
@@ -1634,12 +1716,12 @@ async function purgeWalkPages(pageIds: string[]): Promise<number> {
       .purgeImages([...new Set(imagePaths)])
       .catch((err) => console.warn('[TRASH] 批量清理页面图片失败:', err))
   }
-  // 导出记录：库内行删除；HTML 报告文件移入废纸篓（可恢复，不直接销毁用户文件）
+  // 导出记录：库内行删除；HTML 报告文件直接物理删除（不进废纸篓）
   const reports = await db.reportRecords.where('pageId').anyOf(ids).toArray()
   for (const r of reports) {
     if (r.filePath) {
       await window.electronAPI
-        .deleteReportFile(r.filePath)
+        .purgeReportFile(r.filePath)
         .catch((err) => console.warn('[TRASH] 清理报告文件失败:', r.id, err))
     }
   }
@@ -1676,7 +1758,7 @@ export async function permanentlyDeleteWalkProjects(ids: string[]): Promise<Tras
       for (const r of restReports) {
         if (r.filePath) {
           await window.electronAPI
-            .deleteReportFile(r.filePath)
+            .purgeReportFile(r.filePath)
             .catch((err) => console.warn('[TRASH] 清理报告文件失败:', r.id, err))
         }
       }
@@ -1705,13 +1787,17 @@ export async function permanentlyDeleteWalkProjects(ids: string[]): Promise<Tras
   return res
 }
 
-/** 彻底删除回收站内文件夹：子孙文件夹与各层页面记录、问题、磁盘图片全清 */
-export async function permanentlyDeleteWalkFolders(ids: string[]): Promise<TrashOpResult> {
+/** 彻底删除文件夹：子孙文件夹与各层页面记录、问题、磁盘图片全清。
+ *  allowLive=false 仅处理已软删记录（回收站），true 放行未软删记录（删除弹窗「彻底删除」） */
+export async function permanentlyDeleteWalkFolders(
+  ids: string[],
+  allowLive = false
+): Promise<TrashOpResult> {
   const res: TrashOpResult = { ok: 0, toRoot: 0, failed: 0 }
   const validRoots: string[] = []
   for (const id of ids) {
     const row = await db.folders.get(id)
-    if (!row || !row.deletedAt) {
+    if (!row || (!allowLive && !row.deletedAt)) {
       res.failed++
       continue
     }
@@ -1721,9 +1807,9 @@ export async function permanentlyDeleteWalkFolders(ids: string[]): Promise<Trash
   try {
     // 与 softDeleteFolders / deleteFolderCascade 同口径收集子孙（BFS 防环）
     const bundle = await captureBatchDeleteUndo(validRoots, [])
-    const pageIds = bundle.pages.filter((p) => p.deletedAt).map((p) => p.id)
-    const folderIds = bundle.folders.filter((f) => f.deletedAt).map((f) => f.id)
-    if (pageIds.length) await purgeWalkPages(pageIds)
+    const pageIds = bundle.pages.filter((p) => allowLive || !!p.deletedAt).map((p) => p.id)
+    const folderIds = bundle.folders.filter((f) => allowLive || !!f.deletedAt).map((f) => f.id)
+    if (pageIds.length) await purgeWalkPages(pageIds, allowLive)
     if (folderIds.length) await db.folders.bulkDelete(folderIds)
     res.ok = validRoots.length
   } catch (err) {
@@ -1733,11 +1819,14 @@ export async function permanentlyDeleteWalkFolders(ids: string[]): Promise<Trash
   return res
 }
 
-/** 彻底删除回收站内页面 */
-export async function permanentlyDeleteWalkPages(ids: string[]): Promise<TrashOpResult> {
+/** 彻底删除页面（allowLive=true 放行未软删记录，删除弹窗「彻底删除」用） */
+export async function permanentlyDeleteWalkPages(
+  ids: string[],
+  allowLive = false
+): Promise<TrashOpResult> {
   const res: TrashOpResult = { ok: 0, toRoot: 0, failed: 0 }
   try {
-    res.ok = await purgeWalkPages(ids)
+    res.ok = await purgeWalkPages(ids, allowLive)
   } catch (err) {
     console.warn('[TRASH] 彻底删除页面失败:', ids, err)
     res.failed += ids.length
@@ -1745,18 +1834,21 @@ export async function permanentlyDeleteWalkPages(ids: string[]): Promise<TrashOp
   return res
 }
 
-/** 彻底删除回收站内报告：HTML 报告文件移入系统废纸篓（可恢复），库内记录删除。
- *  走查/产品两模式共用（仅处理已软删记录） */
-export async function permanentlyDeleteReports(ids: string[]): Promise<TrashOpResult> {
+/** 彻底删除报告：HTML 报告文件直接物理删除（不进废纸篓），库内记录删除。
+ *  走查/产品两模式共用；allowLive=false 仅处理已软删记录（回收站），true 放行未软删记录（删除弹窗「彻底删除」） */
+export async function permanentlyDeleteReports(
+  ids: string[],
+  allowLive = false
+): Promise<TrashOpResult> {
   const res: TrashOpResult = { ok: 0, toRoot: 0, failed: 0 }
   const rows = (await db.reportRecords.bulkGet(ids)).filter(
-    (r): r is ReportRecord => !!r && !!r.deletedAt
+    (r): r is ReportRecord => !!r && (allowLive || !!r.deletedAt)
   )
   for (const r of rows) {
     try {
       if (r.filePath) {
         await window.electronAPI
-          .deleteReportFile(r.filePath)
+          .purgeReportFile(r.filePath)
           .catch((err) => console.warn('[TRASH] 清理报告文件失败:', r.id, err))
       }
       await db.reportRecords.delete(r.id)
@@ -1770,12 +1862,15 @@ export async function permanentlyDeleteReports(ids: string[]): Promise<TrashOpRe
   return res
 }
 
-/** 彻底删除回收站内对比组：组内标注连带附件原图/复验截图物理清理（组双图与页面/其他组共享，不清理），
- *  仅处理已软删记录 */
-export async function permanentlyDeleteWalkGroups(ids: string[]): Promise<TrashOpResult> {
+/** 彻底删除对比组：组内标注连带附件原图/复验截图物理清理（组双图与页面/其他组共享，不清理）；
+ *  allowLive=false 仅处理已软删记录（回收站），true 放行未软删记录（删除弹窗「彻底删除」） */
+export async function permanentlyDeleteWalkGroups(
+  ids: string[],
+  allowLive = false
+): Promise<TrashOpResult> {
   const res: TrashOpResult = { ok: 0, toRoot: 0, failed: 0 }
   const rows = (await db.compareGroups.bulkGet(ids)).filter(
-    (g): g is CompareGroup => !!g && !!g.deletedAt
+    (g): g is CompareGroup => !!g && (allowLive || !!g.deletedAt)
   )
   res.failed += ids.length - rows.length
   for (const g of rows) {

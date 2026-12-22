@@ -10,6 +10,12 @@ export default {
   loading: 'Loading...',
   /** Soft-delete (trash) toast: shown after deleting a project/folder/page, restorable from Trash */
   movedToTrash: 'Moved to Trash. Restore it from the Trash.',
+  /** Confirm dialog "Delete Permanently" checkbox: skips the Trash */
+  permanentDelete: 'Delete Permanently',
+  /** Confirm dialog bottom-left "Delete Permanently" checkbox label */
+  permanentCheckbox: 'Delete permanently (skip Trash)',
+  /** Permanent deletion toast */
+  deletedForever: 'Permanently deleted',
   /** macOS screen recording permission guide (screenshot feature) */
   perm: {
     title: 'Screen Recording Permission Required',

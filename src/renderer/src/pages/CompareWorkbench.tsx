@@ -1,8 +1,8 @@
 import { useLiveQuery } from 'dexie-react-hooks'
 import { useParams, Link, useSearchParams, useLocation, useNavigate } from 'react-router-dom'
-import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
-import { db, genId, recordVisit, touchPage, deleteIssuesCascade, softDeletePages, softDeleteGroups, ensurePageGroups, CATEGORY_UNSET, Issue, IssueAttachment, Category, Severity, TargetImage, AnnotationShape, CompareGroup, PLATFORM_LABELS, aiAnnotationsToIssues, isRegion, type WalkthroughPage, type Project, type Folder } from '../db'
+import { db, genId, recordVisit, touchPage, deleteIssuesCascade, softDeletePages, softDeleteGroups, permanentlyDeleteWalkPages, permanentlyDeleteWalkGroups, ensurePageGroups, CATEGORY_UNSET, Issue, IssueAttachment, Category, Severity, TargetImage, AnnotationShape, CompareGroup, PLATFORM_LABELS, aiAnnotationsToIssues, isRegion, type WalkthroughPage, type Project, type Folder } from '../db'
 import AnnotationCanvas, { NormalizedRect } from '../components/AnnotationCanvas'
 import GroupWalkEngine, { PickElementIcon, type GroupWalkEngineHandle } from '../components/GroupWalkEngine'
 import LinkInputModal from '../components/LinkInputModal'
@@ -12,10 +12,8 @@ import IssueEditorModal from '../components/IssueEditorModal'
 import IssueDrawer from '../components/IssueDrawer'
 import RegionNoteModal from '../components/RegionNoteModal'
 import { confirmDialog } from '../components/ConfirmDialog'
-import DevShotCapturer, { type DevCaptureResult, type DevShotCapturerHandle } from '../components/DevShotCapturer'
-import { fetchDesignShot, fetchFrameSize, resolveDevUrl } from '../utils/groupCapture'
-import { parseHeronZip, extractHeronFrame, HeronParseError, type HeronFrameOption, type HeronPackage } from '../utils/heronHandoff'
-import { heronFrameCache, writeHeronFrameMeta } from '../utils/heronFrame'
+import DevShotCapturer, { CAPTURE_GUARD_MS, type DevCaptureResult, type DevShotCapturerHandle } from '../components/DevShotCapturer'
+import { fetchDesignShot, fetchFrameSize, resolveDevUrl, resolveDevViewport } from '../utils/groupCapture'
 import { showToast } from '../components/Toast'
 import { tr } from '../i18n'
 import ReverifyModal from '../components/ReverifyModal'
@@ -256,14 +254,14 @@ interface WorkbenchPaneProps {
   parentFolder?: Folder
   /** 设计规范菜单开关：宿主持有（切组不重读 config），设置页「通用」切换后经事件同步 */
   specMenuOn: boolean
+  /** 本面板是否为当前激活组（保活显隐切换沿）：激活瞬间需回放滚动位置（display:none 期间浏览器销毁布局框，滚动归零） */
+  active: boolean
   onSwitchGroup: (groupId: string) => void
   /** 打开新建弹窗（双图 / Figma+开发链接二选一） */
   onOpenAddGroup: () => void
   /** 组标签右键菜单动作：作用于被右键的组（不一定是当前激活组） */
   onOpenRenameGroup: (group: CompareGroup) => void
   onOpenEditImages: (group: CompareGroup) => void
-  /** 组右键「编辑链接」：组带 Figma/开发链接时显示，不限 auto 组 */
-  onOpenEditLinks: (group: CompareGroup) => void
   onDeleteGroup: (group: CompareGroup) => void
 }
 
@@ -278,12 +276,18 @@ function CompareWorkbenchHost() {
   const { projectId, pageId } = useParams<{ projectId: string; pageId: string }>()
   const navigate = useNavigate()
   const page = useLiveQuery(() => db.pages.get(pageId!), [pageId])
-  /** 跨组稳定数据：项目 / 页面所在文件夹（横幅返回链接用）；切组只重挂面板，横幅数据不闪空 */
-  const project = useLiveQuery(() => db.projects.get(projectId!), [projectId])
-  const parentFolder = useLiveQuery(
-    () => (page?.folderId ? db.folders.get(page.folderId) : undefined),
-    [page?.folderId]
-  )
+  /** 跨组稳定数据：项目 / 页面所在文件夹（横幅返回链接用）；切组只重挂面板，横幅数据不闪空。
+      两者合成一次原子查询——分开查时项目先落库、文件夹后到，返回文案会先闪项目名再跳文件夹名。
+      查询内先取页面再并行取项目/文件夹：若依赖外部 page?.folderId，首帧 page 未加载时
+      查询会早产一次「只有项目名」的中间态，文案仍会闪一下 */
+  const backCtx = useLiveQuery(async () => {
+    const p = await db.pages.get(pageId!)
+    const [project, parentFolder] = await Promise.all([
+      db.projects.get(projectId!),
+      p?.folderId ? db.folders.get(p.folderId) : Promise.resolve(undefined)
+    ])
+    return { project, parentFolder }
+  }, [projectId, pageId])
   /** 设计规范菜单开关：宿主持有（切组不重读 config），设置页切换后经 spec-menu-change 事件即时同步 */
   const [specMenuOn, setSpecMenuOn] = useState(true)
   useEffect(() => {
@@ -339,6 +343,56 @@ function CompareWorkbenchHost() {
   }, [allGroups, activeGroupId])
   const activeGroup = allGroups.find((g) => g.id === activeGroupId) ?? null
 
+  // 组图预取（宿主）：组清单就绪后把本页所有组的双图读进模块级缓存并预热解码。
+  // 面板懒初始化直读缓存，任意组切换首帧即有完整画布，不闪「上传」空态
+  useEffect(() => {
+    for (const g of allGroups) {
+      for (const p of [g.designImagePath, g.screenshotPath]) {
+        if (!p || imageDataUrlCache.has(p)) continue
+        void window.electronAPI.readImage(p).then((url) => {
+          if (!url) return
+          imageDataUrlCache.set(p, url)
+          const img = new Image()
+          img.src = url
+          img.decode().catch(() => {})
+        })
+      }
+    }
+  }, [allGroups])
+
+  // 切组先备图：目标组双图尚未进缓存（首次切到该组）时先读图 + 预热解码再切，
+  // 新面板首帧即为完整画面；300ms 兜底超时不阻塞切换（读不到按无缓存路径挂载）
+  const handleSwitchGroup = (id: string) => {
+    const g = allGroups.find((x) => x.id === id)
+    const paths = g ? ([g.designImagePath, g.screenshotPath].filter(Boolean) as string[]) : []
+    const missing = paths.filter((p) => !imageDataUrlCache.get(p))
+    if (!missing.length) {
+      setActiveGroupId(id)
+      return
+    }
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      setActiveGroupId(id)
+    }
+    const fallback = window.setTimeout(finish, 300)
+    void Promise.all(
+      missing.map((p) =>
+        window.electronAPI.readImage(p).then((url) => {
+          if (!url) return
+          imageDataUrlCache.set(p, url)
+          const img = new Image()
+          img.src = url
+          img.decode().catch(() => {})
+        })
+      )
+    ).then(() => {
+      window.clearTimeout(fallback)
+      finish()
+    })
+  }
+
   // 切组（页面内）：终止上一组仍在运行的 AI 任务并标记提示，新组面板挂载时消费一次显示
   const prevGroupRef = useRef<string | null>(null)
   useEffect(() => {
@@ -360,8 +414,6 @@ function CompareWorkbenchHost() {
   const [renameTarget, setRenameTarget] = useState<CompareGroup | null>(null)
   /** 修改图片目标组：右键菜单「修改图片」触发（null 关闭弹窗） */
   const [imagesTarget, setImagesTarget] = useState<CompareGroup | null>(null)
-  /** 编辑链接目标组：右键菜单「编辑链接」触发（null 关闭弹窗） */
-  const [linksTarget, setLinksTarget] = useState<CompareGroup | null>(null)
   /** 新组默认名：对比组1、对比组2…（跳过本页已被占用的序号；manual/auto 组统一排号） */
   const nextGroupDefaultName = useMemo(() => {
     const used = new Set(allGroups.map((g) => g.name))
@@ -369,22 +421,39 @@ function CompareWorkbenchHost() {
     while (used.has(tr('groupDefaultName', 'compareWorkbench', { n }))) n += 1
     return tr('groupDefaultName', 'compareWorkbench', { n })
   }, [allGroups])
-  /** 删除当前组：二次确认 → 软删进回收站（组内标注连带清除，可还原）→ 切到剩余第一组 */
+  /** 删除当前组：二次确认 → 默认软删进回收站（组内标注连带清除，可还原），可选「彻底删除」直接物理清除 → 切到剩余第一组 */
   const handleDeleteGroup = async (target?: CompareGroup) => {
     const g = target ?? activeGroup
     if (!g || !projectId) return
-    const ok = await confirmDialog({
+    const choice = await confirmDialog({
       title: tr('deleteGroup', 'compareWorkbench'),
       message: tr('groupDeleteConfirm', 'compareWorkbench', { name: g.name }),
-      tone: 'danger'
+      tone: 'danger',
+      permanent: true
     })
-    if (!ok) return
-    await softDeleteGroups([g.id])
-    showToast(tr('movedToTrash', 'common'), { tone: 'info' })
+    if (choice === 'cancel') return
+    if (choice === 'permanent') await permanentlyDeleteWalkGroups([g.id], true)
+    else await softDeleteGroups([g.id])
+    showToast(tr(choice === 'permanent' ? 'deletedForever' : 'movedToTrash', 'common'), { tone: 'info' })
     // 回退到剩余首组；删除的是非激活组时不影响当前画板
     const rest = allGroups.filter((x) => x.id !== g.id)
     setActiveGroupId((cur) => (cur === g.id ? (rest[0]?.id ?? null) : cur))
   }
+
+  // 组面板保活：最近访问的组常驻挂载（仅显隐切换），切组零重建 → 无闪白、滚动/撤销栈原位保留。
+  // 上限 4 组：每组常驻一个隐藏采集 webview（about:blank 待命），超出后卸载最久未访问的组；
+  // 卸载的组再次切到时按普通挂载路径走（首帧直读图片缓存，同样不闪空态）
+  // 注意：hooks 必须在下方提前 return 之前无条件调用，否则首帧（数据未加载走提前 return）
+  // 与次帧（数据就绪走完整渲染）hooks 数量不一致 → "Rendered more hooks" 崩溃白屏
+  const keptGroupIdsRef = useRef<string[]>([])
+  const keptGroupIds = useMemo(() => {
+    if (!activeGroupId) return []
+    const rest = keptGroupIdsRef.current.filter(
+      (id) => id !== activeGroupId && allGroups.some((g) => g.id === id)
+    )
+    keptGroupIdsRef.current = [activeGroupId, ...rest].slice(0, 4)
+    return keptGroupIdsRef.current
+  }, [activeGroupId, allGroups])
 
   // 页面本体不存在（已被删除/加载中）且始终无组：给返回出口，避免空白页
   if (!allGroups.length && !page) {
@@ -414,6 +483,7 @@ function CompareWorkbenchHost() {
           <CreateCompareGroupModal
             pageId={pageId}
             defaultName={nextGroupDefaultName}
+            existingNames={allGroups.map((g) => g.name)}
             onCreated={(id) => {
               setGroupCreateOpen(false)
               setActiveGroupId(id)
@@ -433,25 +503,34 @@ function CompareWorkbenchHost() {
 
   return (
     <>
-      <WorkbenchPane
-        key={activeGroupId ?? 'none'}
-        group={activeGroup}
-        groups={allGroups}
-        page={page}
-        project={project}
-        parentFolder={parentFolder}
-        specMenuOn={specMenuOn}
-        onSwitchGroup={setActiveGroupId}
-        onOpenAddGroup={() => setGroupCreateOpen(true)}
-        onOpenRenameGroup={(g) => setRenameTarget(g)}
-        onOpenEditImages={(g) => setImagesTarget(g)}
-        onOpenEditLinks={(g) => setLinksTarget(g)}
-        onDeleteGroup={(g) => void handleDeleteGroup(g)}
-      />
+      {allGroups
+        .filter((g) => keptGroupIds.includes(g.id))
+        .map((g) => (
+          <div
+            key={g.id}
+            style={{ display: g.id === activeGroupId ? 'contents' : 'none' }}
+          >
+            <WorkbenchPane
+              active={g.id === activeGroupId}
+              group={g}
+              groups={allGroups}
+              page={page}
+              project={backCtx?.project}
+              parentFolder={backCtx?.parentFolder}
+              specMenuOn={specMenuOn}
+              onSwitchGroup={handleSwitchGroup}
+              onOpenAddGroup={() => setGroupCreateOpen(true)}
+              onOpenRenameGroup={(g) => setRenameTarget(g)}
+              onOpenEditImages={(g) => setImagesTarget(g)}
+              onDeleteGroup={(g) => void handleDeleteGroup(g)}
+            />
+          </div>
+        ))}
       {groupCreateOpen && pageId && (
         <CreateCompareGroupModal
           pageId={pageId}
           defaultName={nextGroupDefaultName}
+          existingNames={allGroups.map((g) => g.name)}
           onCreated={(id) => {
             setGroupCreateOpen(false)
             setActiveGroupId(id)
@@ -467,12 +546,16 @@ function CompareWorkbenchHost() {
         />
       )}
       {imagesTarget && <GroupEditImagesModal group={imagesTarget} onCancel={() => setImagesTarget(null)} />}
-      {linksTarget && <GroupEditLinksModal group={linksTarget} onCancel={() => setLinksTarget(null)} />}
     </>
   )
 }
 
-function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn, onSwitchGroup, onOpenAddGroup, onOpenRenameGroup, onOpenEditImages, onOpenEditLinks, onDeleteGroup }: WorkbenchPaneProps) {
+/** 横幅返回链接缓存（按页面 id）：数据查询落库前的首帧直接显示上次解析好的文案与目标，
+    消除「兜底文案 → 文件夹名」的跳变（从导出报告等页面返回再进同一页时零闪跳）；
+    首次访问的页面无缓存，加载期横幅只显示返回箭头不显示文案 */
+const backLinkCache = new Map<string, { label: string; target: string }>()
+
+function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn, active, onSwitchGroup, onOpenAddGroup, onOpenRenameGroup, onOpenEditImages, onDeleteGroup }: WorkbenchPaneProps) {
   const { t } = useTranslation('compareWorkbench')
   const { projectId, pageId } = useParams<{ projectId: string; pageId: string }>()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -508,9 +591,15 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
       window.removeEventListener('keydown', onKey)
     }
   }, [groupMenu])
-  /** 横幅返回链接目标与文案（文件夹已删除时兜底回项目根） */
-  const backTarget = parentFolder ? `/project/${projectId}?f=${parentFolder.id}` : `/project/${projectId}`
-  const backLabel = parentFolder?.name ?? project?.name ?? t('backToProject')
+  /** 横幅返回链接目标与文案（文件夹已删除时兜底回项目根）；解析成功后写入缓存供下次首帧直显 */
+  const resolvedTarget = parentFolder ? `/project/${projectId}?f=${parentFolder.id}` : `/project/${projectId}`
+  const resolvedLabel = parentFolder?.name ?? project?.name
+  const cachedBack = pageId ? backLinkCache.get(pageId) : undefined
+  useEffect(() => {
+    if (resolvedLabel && pageId) backLinkCache.set(pageId, { label: resolvedLabel, target: resolvedTarget })
+  }, [resolvedLabel, resolvedTarget, pageId])
+  const backTarget = resolvedLabel ? resolvedTarget : (cachedBack?.target ?? resolvedTarget)
+  const backLabel = resolvedLabel ?? cachedBack?.label
   // 本组标注：按当前激活组过滤（手动标注与走查采集结果共用同一清单，旧数据 groupId 为空时归入默认组）
   const issues = useLiveQuery(
     async () =>
@@ -526,8 +615,9 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
     mode: ViewMode
     sliderPos: number
     showDivider: boolean
-    syncScroll: boolean
     pickerSync: boolean
+    /** 画布滚动位置（side-by-side 取设计稿容器，叠加模式取叠加容器）：切组回来恢复滚动 */
+    scroll?: { left: number; top: number }
   }
   const wbViewKey = `wb-view:${projectId}/${pageId}/${group.id}`
   const savedWbView: Partial<WbViewState> = (() => {
@@ -538,8 +628,14 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
     }
   })()
 
-  const [designUrl, setDesignUrl] = useState('')
-  const [shotUrl, setShotUrl] = useState('')
+  // 双图首帧直读模块级缓存（宿主已预取）：同步拿到 dataUrl，挂载首帧即渲染完整画布，
+  // 不再先闪一帧「上传」空态；后续组记录变化仍走下方 effect 异步刷新
+  const [designUrl, setDesignUrl] = useState(() =>
+    group.designImagePath ? imageDataUrlCache.get(group.designImagePath) ?? '' : ''
+  )
+  const [shotUrl, setShotUrl] = useState(() =>
+    group.screenshotPath ? imageDataUrlCache.get(group.screenshotPath) ?? '' : ''
+  )
   const [mode, setMode] = useState<ViewMode>(() => savedWbView.mode ?? 'side-by-side')
   /** 页面内全屏标注：仅切换本页布局（隐藏横幅/工具栏 + body class 折叠侧边栏），不调用 Electron 系统全屏。
    *  状态按页面记入 sessionStorage：跳转「导出报告」后返回本页仍恢复全屏；退出全屏或点返回项目即清除。 */
@@ -547,14 +643,17 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
     sessionStorage.getItem(`annotate-fullscreen:${projectId}/${pageId}`) === '1'
   )
   const [zoom, setZoom] = useState(() => savedWbView.zoom ?? 1)
-  const [syncScroll, setSyncScroll] = useState(() => savedWbView.syncScroll ?? true)
+  /** 缩放拖动快速调焦：记录按下起点与起始缩放，左右拖动 1px ≈ 1% */
+  const zoomDragRef = useRef<{ startX: number; startZoom: number } | null>(null)
+  /** 缩放统一边界（0.25x ~ 3x），步进按钮与拖动共用 */
+  const clampZoom = (z: number) => Math.min(3, Math.max(0.25, z))
   /** 取色是否同步双图：开启时一次点击在设计稿与开发截图同一坐标各生成一条吸色标注 */
   const [pickerSync, setPickerSync] = useState(() => savedWbView.pickerSync ?? true)
   /** 吸色同步取样：正在悬停一侧的上报采样点（归一化 + 来源画布），对侧画布据此镜像放大镜 */
   const [pickerPixel, setPickerPixel] = useState<{ nx: number; ny: number; from: TargetImage } | null>(null)
   const [sliderPos, setSliderPos] = useState(() => savedWbView.sliderPos ?? 50)
-  /** 滑块模式：是否显示分界线（隐藏后画布分界线与调整滑杆都收起） */
-  const [showDivider, setShowDivider] = useState(() => savedWbView.showDivider ?? true)
+  /** 滑块模式：是否显示分界线（沿用历史持久化值；显隐开关已从工具栏移除，分界线常显） */
+  const [showDivider] = useState(() => savedWbView.showDivider ?? true)
   /** 当前标注工具，默认抓手（浏览/平移），选择标注工具后可直接绘制 */
   const [tool, setTool] = useState<ToolValue>('hand')
   /** 吸色工具 + 同步取样开启时才镜像放大镜；关闭（切工具/关同步）时清掉残留采样点 */
@@ -562,13 +661,57 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
   useEffect(() => {
     if (!pickerSyncActive) setPickerPixel(null)
   }, [pickerSyncActive])
+  // 画布滚动位置（切组回来恢复用）：滚动是高频事件，走 ref 暂存，随视图状态写回合并落盘
+  const wbScrollRef = useRef<{ left: number; top: number }>(savedWbView.scroll ?? { left: 0, top: 0 })
   // 视图状态变化即时写回 sessionStorage（切组后再回来仍保留本组的缩放/模式等）
   useEffect(() => {
     sessionStorage.setItem(
       wbViewKey,
-      JSON.stringify({ zoom, mode, sliderPos, showDivider, syncScroll, pickerSync })
+      JSON.stringify({ zoom, mode, sliderPos, showDivider, pickerSync, scroll: wbScrollRef.current })
     )
-  }, [wbViewKey, zoom, mode, sliderPos, showDivider, syncScroll, pickerSync])
+  }, [wbViewKey, zoom, mode, sliderPos, showDivider, pickerSync])
+
+  // 挂载后恢复本组滚动位置：等画布图片解码完成（布局高度就位）再应用，最多等 600ms。
+  // 仅挂载时执行一次——面板按组 key 重挂载，effect 作用域天然是单组生命周期
+  useEffect(() => {
+    let raf = 0
+    const t0 = performance.now()
+    const apply = () => {
+      const panels = [designRef.current, shotRef.current, overlayPanelRef.current]
+      const imgs = panels.flatMap((el) => (el ? Array.from(el.querySelectorAll('img')) : []))
+      const ready = imgs.every((img) => img.complete)
+      if (!ready && performance.now() - t0 < 600) {
+        raf = requestAnimationFrame(apply)
+        return
+      }
+      const { left, top } = wbScrollRef.current
+      const targets = mode === 'side-by-side' ? [designRef.current, shotRef.current] : [overlayPanelRef.current]
+      for (const el of targets) {
+        if (!el) continue
+        el.scrollLeft = left
+        el.scrollTop = top
+      }
+    }
+    raf = requestAnimationFrame(apply)
+    return () => cancelAnimationFrame(raf)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  // 保活激活回放：wrapper display:none 期间浏览器销毁布局框（滚动位置归零），
+  // 挂载恢复 effect 只在挂载时执行一次（且挂载时若处于后台保活，那次恢复同样无效），
+  // 故在「由隐藏变激活」的沿上按保存的视图状态重新应用滚动——切组回来画板原位不动
+  const prevActiveRef = useRef(active)
+  useEffect(() => {
+    const wasActive = prevActiveRef.current
+    prevActiveRef.current = active
+    if (!active || wasActive) return
+    const { left, top } = wbScrollRef.current
+    const targets = mode === 'side-by-side' ? [designRef.current, shotRef.current] : [overlayPanelRef.current]
+    for (const el of targets) {
+      if (!el) continue
+      el.scrollLeft = left
+      el.scrollTop = top
+    }
+  }, [active, mode])
   /** 问题清单抽屉 */
   const [drawerOpen, setDrawerOpen] = useState(false)
   // 问题清单点击卡片 → 画布上对应标注闪烁定位（约 2.2s 后自动清除）
@@ -684,6 +827,8 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
   const overlayCanvasRef = useRef<HTMLDivElement>(null)
   /** 走查引擎句柄：横幅 AI 按钮（URL 组分流）与截图面板悬停菜单（重采/拾取/结构化比对）调用 */
   const engineRef = useRef<GroupWalkEngineHandle>(null)
+  /** 元素拾取进行中：拾取按钮据此呈现开关态（拾取中再点一次取消） */
+  const [pickingActive, setPickingActive] = useState(false)
   /** 叠加模式滚动容器（抓手/空格平移用） */
   const overlayPanelRef = useRef<HTMLDivElement>(null)
 
@@ -732,6 +877,38 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
     }
   }, [group.designImagePath, group.screenshotPath])
 
+  // 首组图片/链接变化时同步页面级字段（页面级 = 首组内容，与新建/编辑页口径一致）：
+  // 网格封面、文件夹卡缩略、最近访问都读页面级 designImagePath/screenshotPath，只写组
+  // （Figma 读取、本地重传、引擎采集成功）不同步会让封面停留在旧图或「暂无设计稿」。
+  // 仅字段有实际变化时写入——无变化跳过，避免每次打开工作台刷新卡片「编辑于」时间
+  useEffect(() => {
+    if (!pageId) return
+    let alive = true
+    const designPath = group.designImagePath
+    const shotPath = group.screenshotPath
+    void (async () => {
+      const [all, page] = await Promise.all([
+        db.compareGroups.where('pageId').equals(pageId).toArray(),
+        db.pages.get(pageId)
+      ])
+      if (!alive || !page) return
+      const active = all.filter((g) => !g.deletedAt)
+      if (!active.length) return
+      const first = active.reduce((a, b) => (a.createdAt <= b.createdAt ? a : b))
+      if (first.id !== group.id) return
+      const patch: Record<string, unknown> = {}
+      if (designPath && page.designImagePath !== designPath) patch.designImagePath = designPath
+      if (shotPath && page.screenshotPath !== shotPath) patch.screenshotPath = shotPath
+      // 链接按 EditPageModal 口径：首组有值才覆盖页面级兜底，无值不清空
+      if (group.figmaUrl && page.figmaUrl !== group.figmaUrl) patch.figmaUrl = group.figmaUrl
+      if (group.devUrl && page.devUrl !== group.devUrl) patch.devUrl = group.devUrl
+      if (Object.keys(patch).length) await db.pages.update(pageId, { ...patch, updatedAt: Date.now() })
+    })().catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [group.designImagePath, group.screenshotPath, group.figmaUrl, group.devUrl, group.id, pageId])
+
   // ===== 重新上传本组设计稿 / 开发截图（更新组记录；旧图可能与页面默认组共享，不物理删除） =====
   const handleReupload = async (target: 'design' | 'screenshot') => {
     const result = await window.electronAPI.selectImage()
@@ -740,7 +917,8 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
       group.id,
       target === 'design'
         ? { designImagePath: result.relativePath }
-        : { screenshotPath: result.relativePath }
+        : // 本地图替换开发截图：清空采集逻辑宽，测量回退按图物理像素
+          { screenshotPath: result.relativePath, shotViewportWidth: undefined }
     )
   }
 
@@ -748,17 +926,27 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
   const [reupDesignOpen, setReupDesignOpen] = useState(false)
   const [reupDesignBusy, setReupDesignBusy] = useState(false)
   const [reupDesignErr, setReupDesignErr] = useState('')
+  // Figma 链接输入弹窗：叠于重传弹窗之上，链接按组独立（写入当前组，不再共用页面级链接）
+  const [figmaLinkOpen, setFigmaLinkOpen] = useState(false)
 
-  /** 直接读取 Figma 设计稿：按页面绑定的 Figma 链接拉取画板截图，落盘替换当前设计稿 */
-  const handleFigmaReupload = async () => {
-    if (!pageId || reupDesignBusy) return
-    const figUrl = (page?.figmaUrl ?? '').trim()
-    if (!figUrl) {
-      setReupDesignErr(t('reupDesignNoFigmaUrl'))
-      return
-    }
+  // 开发截图重新上传弹窗：二选一（本地文件 / 开发 URL 采集），error 展示在弹窗内
+  const [reupShotOpen, setReupShotOpen] = useState(false)
+  const [reupShotErr, setReupShotErr] = useState('')
+  // 工作台内嵌开发 URL 采集：链接输入弹窗 + 采集互斥位/错误/视口/实时画面 key
+  const [devLinkOpen, setDevLinkOpen] = useState(false)
+  const [capBusy, setCapBusy] = useState<'dev' | null>(null)
+  const [capErr, setCapErr] = useState('')
+  const [devVp, setDevVp] = useState<{ width: number; height?: number }>({ width: 1440 })
+  const [devCapUrl, setDevCapUrl] = useState('')
+  const [devCapNonce, setDevCapNonce] = useState(0)
+  const capturerRef = useRef<DevShotCapturerHandle | null>(null)
+
+  /** 读取 Figma 设计稿：链接由弹窗输入（预填本组链接，缺省回填页面链接），确认后写入当前组并拉取画板截图落盘 */
+  const handleFigmaReupload = async (figUrl: string) => {
+    if (!pageId || reupDesignBusy || !figUrl) return
     setReupDesignBusy(true)
     setReupDesignErr('')
+    armCapGuard()
     try {
       const cfg = await window.electronAPI.getConfig()
       const pat = patFromConfig(cfg)
@@ -773,14 +961,111 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
       }
       const buf = await (await fetch(fig.data.screenshotDataUrl)).arrayBuffer()
       const relPath = await window.electronAPI.saveImage(buf, 'png')
-      // 手动双图为组级数据：仅更新当前组的设计稿，页面字段与旧图不动（可能被默认组共享）
-      await db.compareGroups.update(group.id, { designImagePath: relPath })
+      // 手动双图为组级数据：仅更新当前组的设计稿与本组 Figma 链接（组间独立），页面字段与旧图不动
+      await db.compareGroups.update(group.id, { figmaUrl: figUrl, designImagePath: relPath })
       setReupDesignOpen(false)
     } catch (e) {
       setReupDesignErr(e instanceof Error ? e.message : String(e))
     } finally {
+      disarmCapGuard()
       setReupDesignBusy(false)
     }
+  }
+
+  /** Figma 链接弹窗确认：收起输入框，携带链接进入读取流程（读取中状态/错误仍展示在重传弹窗内） */
+  const confirmFigmaLink = (url: string): void => {
+    setFigmaLinkOpen(false)
+    void handleFigmaReupload(url)
+  }
+
+  // ===== 工作台内嵌开发 URL 采集（与修改图片弹窗采集同构）：保险丝 + 视口对齐 + 成功落盘写组 =====
+  const capGuardRef = useRef<number | null>(null)
+  const disarmCapGuard = (): void => {
+    if (capGuardRef.current !== null) {
+      window.clearTimeout(capGuardRef.current)
+      capGuardRef.current = null
+    }
+  }
+  // 采集保险丝：任何原因导致的挂起（如登录页拦截未触发回调）2 分钟后强制释放互斥位
+  // （幂等覆盖两套互斥位：弹窗/开发采集用 capBusy，工作台 Figma 重传用 reupDesignBusy）
+  const armCapGuard = (): void => {
+    disarmCapGuard()
+    capGuardRef.current = window.setTimeout(() => {
+      capGuardRef.current = null
+      setCapErr(t('capTimeout'))
+      setCapBusy(null)
+      setReupDesignErr(t('capTimeout'))
+      setReupDesignBusy(false)
+    }, CAPTURE_GUARD_MS)
+  }
+  useEffect(() => disarmCapGuard, [])
+
+  /** 启动开发采集：视口对齐当前设计稿（无图回退 1440），挂载采集器实时画面 */
+  const startDevCapture = (raw: string): void => {
+    setCapBusy('dev')
+    setCapErr('')
+    armCapGuard()
+    void (async () => {
+      const vp = await resolveDevViewport({
+        designDataUrl: designUrl || null,
+        figmaUrl: ((group.figmaUrl ?? '') || (page?.figmaUrl ?? '')).trim() || null,
+        cachedFrame: null
+      })
+      setDevVp(vp)
+      setDevCapUrl(resolveDevUrl(raw) ?? raw)
+      setDevCapNonce((n) => n + 1)
+    })()
+  }
+
+  /** 链接弹窗确认：来源链接写入组记录（AI 识别可用）后立即采集 */
+  const confirmDevLink = (url: string): void => {
+    const norm = resolveDevUrl(url) ?? url
+    setDevLinkOpen(false)
+    void db.compareGroups.update(group.id, { devUrl: norm })
+    startDevCapture(norm)
+  }
+
+  /** 采集成功：落盘写入组记录（liveQuery 自动刷新画布），实时画面随 shotUrl 有值收起 */
+  const handleShotCaptured = (result: DevCaptureResult): void => {
+    void (async () => {
+      try {
+        const rel = await window.electronAPI.saveDataUrl(result.dataUrl)
+        // 开发截图按设备像素比落盘：记录采集逻辑宽（CSS px），画布测量与 AI 测量换算回逻辑尺寸
+        await db.compareGroups.update(group.id, {
+          screenshotPath: rel,
+          shotViewportWidth: result.viewport.width
+        })
+        setCapErr('')
+      } catch (e) {
+        setCapErr(e instanceof Error ? e.message : String(e))
+      } finally {
+        disarmCapGuard()
+        setCapBusy(null)
+      }
+    })()
+  }
+
+  /** 采集失败：展示错误并保留实时画面（可重试/取消） */
+  const handleShotFailed = (message: string): void => {
+    disarmCapGuard()
+    setCapErr(message)
+    setCapBusy(null)
+  }
+
+  /** 重试：强制重挂载采集器重新采集 */
+  const retryShot = (): void => {
+    setCapErr('')
+    setCapBusy('dev')
+    armCapGuard()
+    setDevCapNonce((n) => n + 1)
+  }
+
+  /** 放弃本次 URL 采集：清错误与实时画面，回到上传按钮 */
+  const cancelShotCapture = (): void => {
+    disarmCapGuard()
+    setCapErr('')
+    setCapBusy(null)
+    setDevCapUrl('')
   }
 
   // 外部跳转 ?view=auto&autostart=1（新建页面仅填 Figma 链接 + 开发 URL 直达）：挂载即自动发起一次走查；
@@ -931,13 +1216,16 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
   }, [isAnnotateFullscreen])
 
   const handleScroll = (source: 'design' | 'shot') => {
-    if (!syncScroll || mode !== 'side-by-side') return
+    // 双图恒同步滚动（并排模式）：一侧滚动另一侧跟随，不再提供开关
+    if (mode !== 'side-by-side') return
     const from = source === 'design' ? designRef.current : shotRef.current
     const to = source === 'design' ? shotRef.current : designRef.current
     if (from && to) {
       to.scrollTop = from.scrollTop
       to.scrollLeft = from.scrollLeft
     }
+    // 记录滚动位置供切组后恢复（写 ref，随视图状态 effect 落盘）
+    if (from) wbScrollRef.current = { left: from.scrollLeft, top: from.scrollTop }
   }
 
   // 按住空格或使用抓手工具时拖拽：把鼠标位移转成 scroll 位移（并排双图 / 叠加面板通用）
@@ -969,7 +1257,8 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
     const move = (ev: MouseEvent) => {
       const rect = canvas.getBoundingClientRect()
       const pct = ((ev.clientX - rect.left) / rect.width) * 100
-      setSliderPos(Math.min(100, Math.max(0, pct)))
+      // 两端各留 0.5% 余量：拖到贴边时手柄不会被画布裁掉，始终可以抓回来
+      setSliderPos(Math.min(99.5, Math.max(0.5, pct)))
     }
     const up = () => {
       window.removeEventListener('mousemove', move)
@@ -1019,6 +1308,23 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
   }, [regionRunning, regionErrors])
   /** 单击标注：区域框打开备注弹窗（备注随区域发给 AI），其余问题打开问题编辑弹窗 */
   const openIssueEditor = (issue: Issue) => (isRegion(issue) ? setRegionEditing(issue) : setEditingIssue(issue))
+  /** 连续拾取桥接：打开编辑弹窗并等其关闭（保存/取消/删除都置空 editingIssue → resolve），
+   *  引擎收到 resolve 后自动恢复拾取等待下一次点击。拾取标注恒为矩形框（非区域），只走 editingIssue */
+  const editorCloseResolveRef = useRef<(() => void) | null>(null)
+  const openIssueEditorWait = useCallback(
+    (issue: Issue) =>
+      new Promise<void>((resolve) => {
+        editorCloseResolveRef.current = resolve
+        openIssueEditor(issue)
+      }),
+    []
+  )
+  useEffect(() => {
+    if (editingIssue || !editorCloseResolveRef.current) return
+    const resolve = editorCloseResolveRef.current
+    editorCloseResolveRef.current = null
+    resolve()
+  }, [editingIssue])
   /** 区域框分析失败后重试：沿用上次发起分析所用技能 */
   const retryRegion = (regionId: string) => void runRegionAnalysis([regionId], lastSkillIdsRef.current)
 
@@ -1341,27 +1647,6 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
     setEditingIssue(null)
   }
 
-  // 抽屉：快速添加问题
-  const handleQuickAdd = (fields: { description: string; severity: Severity; category: Category; targetImage: TargetImage }) => {
-    if (!pageId) return
-    void db.issues.add({
-      id: genId(),
-      pageId,
-      groupId: group.id,
-      targetImage: fields.targetImage,
-      x: 0,
-      y: 0,
-      width: 0,
-      height: 0,
-      description: fields.description,
-      severity: fields.severity,
-      category: fields.category,
-      status: 'pending',
-      createdAt: Date.now()
-    })
-    void touchPage(pageId)
-  }
-
   // 抽屉：复验
   const openReverify = async (issue: Issue) => {
     setReverifyIssue(issue)
@@ -1440,7 +1725,9 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
       // 覆盖旧候选（仅删除未采纳的）
       if (candidates.length) await db.issues.bulkDelete(candidates.map((i) => i.id))
       // AI 结果转 Issue：测量标注按图片原始尺寸换算 px，吸色标注双图取样
-      const rows = await aiAnnotationsToIssues(pageId, res.issues ?? [], designUrl, shotUrl)
+      const rows = await aiAnnotationsToIssues(pageId, res.issues ?? [], designUrl, shotUrl, {
+        shotLogicalWidth: group.shotViewportWidth
+      })
       // AI 结果归属当前组（自动走查结果同样 stamp 发起时所在组）
       if (rows.length) await db.issues.bulkAdd(rows.map((r) => ({ ...r, groupId: group.id })))
       if (rows.length) void touchPage(pageId)
@@ -1455,6 +1742,89 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
       useAiTasksStore.getState().finish(taskId, false, errText)
       setAiMsg({ ok: false, text: errText })
     }
+  }
+
+  // ===== 多组 AI 识别：弹窗勾选多个对比组（或非当前组）时，串行逐组全图识别 =====
+  // 每组独立注册后台任务（stamp 各自组）与候选覆盖，读取各组已落库双图发起请求；缺双图的组跳过并汇总提示
+  const runAIAnnotateGroups = async (groupIds: string[], skillIds: string[] = []) => {
+    if (!pageId || !aiModel) return
+    // 多选技能说明作为走查指引注入请求（与单组识别同源组装）；规范 Token 摘要整页相同，循环外取一次
+    const skillGuides = skills
+      .filter((s) => skillIds.includes(s.id))
+      .map((s) => {
+        const base = `${s.name}${s.desc ? `：${s.desc}` : ''}${s.url ? `（参考：${s.url}）` : ''}`
+        const guides = (s.guides ?? []).map((g) => g.slice(0, 2000)).join('\n\n')
+        return guides ? `${base}\n技能指南：\n${guides}` : base
+      })
+    const specSummary = page
+      ? await loadProjectSpecTokens(page.projectId, page.platform)
+          .then((toks) => (toks.length ? formatSpecSummary(toks) : undefined))
+          .catch(() => undefined)
+      : undefined
+    let done = 0
+    let skipped = 0
+    for (const gid of groupIds) {
+      const g = groups.find((x) => x.id === gid)
+      const designPath = g?.designImagePath
+      const shotPath = g?.screenshotPath
+      if (!g || !designPath || !shotPath) {
+        skipped++
+        continue
+      }
+      const taskId = useAiTasksStore.getState().start(pageId!, projectId!, page?.pageName ?? '', g.id)
+      try {
+        const [designDataUrl, shotDataUrl] = await Promise.all([
+          window.electronAPI.readImage(designPath),
+          window.electronAPI.readImage(shotPath)
+        ])
+        if (!designDataUrl || !shotDataUrl) {
+          useAiTasksStore.getState().finish(taskId, false, t('aiGroupsReadFail'))
+          skipped++
+          continue
+        }
+        const res = await window.electronAPI.aiAnnotate({
+          modelId: aiModel.id,
+          pageName: page?.pageName ?? '',
+          platformLabel: page ? PLATFORM_LABELS[page.platform] : '',
+          designDataUrl,
+          shotDataUrl,
+          skillGuides: skillGuides.length ? skillGuides : undefined,
+          walkOptions: { specSummary }
+        })
+        // 任务被用户中断：丢弃结果并停止后续组
+        if (useAiTasksStore.getState().tasks.find((tk) => tk.id === taskId)?.status === 'interrupted') {
+          useAiTasksStore.getState().clear(taskId)
+          return
+        }
+        if (!res.ok) {
+          useAiTasksStore.getState().finish(taskId, false, res.message)
+          skipped++
+          continue
+        }
+        // 覆盖该组旧候选（仅删除未采纳的），识别结果归属该组
+        const olds = (issues ?? []).filter(
+          (i) => i.isAISuggested && !i.aiConfirmed && i.source !== 'targeted' && (i.groupId ?? '') === g.id
+        )
+        if (olds.length) await db.issues.bulkDelete(olds.map((i) => i.id))
+        const rows = await aiAnnotationsToIssues(pageId, res.issues ?? [], designDataUrl, shotDataUrl, {
+          shotLogicalWidth: g.shotViewportWidth
+        })
+        if (rows.length) await db.issues.bulkAdd(rows.map((r) => ({ ...r, groupId: g.id })))
+        if (rows.length) void touchPage(pageId)
+        useAiTasksStore
+          .getState()
+          .finish(taskId, true, rows.length ? t('aiDoneWithCount', { n: rows.length }) : t('aiDoneNoDiff'))
+        done++
+      } catch (err) {
+        useAiTasksStore.getState().finish(taskId, false, err instanceof Error ? err.message : String(err))
+        skipped++
+      }
+    }
+    setAiMsg({
+      ok: true,
+      text: t('aiGroupsDone', { n: done }) + (skipped ? t('aiGroupsDoneSkip', { n: skipped }) : '')
+    })
+    if (done) setDrawerOpen(true)
   }
 
   // ===== 定点 AI 分析：仅校验画布上框选的区域（AI 识别按钮 → 勾选「根据手动标注区域进行对比走查」） =====
@@ -1541,7 +1911,8 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
           if (stale.length) await db.issues.bulkDelete(stale.map((i) => i.id))
           const rows = await aiAnnotationsToIssues(pageId, res.issues ?? [], designUrl, shotUrl, {
             source: 'targeted',
-            regionId: region.id
+            regionId: region.id,
+            shotLogicalWidth: group.shotViewportWidth
           })
           if (rows.length) {
             await db.issues.bulkAdd(rows.map((r) => ({ ...r, groupId: group.id })))
@@ -1635,9 +2006,32 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
               </a>
             )}
           </div>
-          {/* 新增对比组：置于端标签 / Figma 设计稿标签下方（从对比组管理栏移入横幅） */}
+          {/* 组标签 + 新增对比组：同一行置于端标签 / Figma 设计稿标签下方；
+              标签仅 2 组及以上显示（单组时页名即组名），重命名/修改图片/删除收进标签右键菜单 */}
           <div className="detail-meta-sub">
-            <button type="button" className="group-add" title={t('addGroupTip')} onClick={onOpenAddGroup}>
+            {groups.length > 1 && (
+              <div className="group-bar-tabs">
+                {groups.map((g) => (
+                  <button
+                    key={g.id}
+                    type="button"
+                    className={`group-tab${g.id === group.id ? ' active' : ''}`}
+                    title={g.name}
+                    onClick={() => {
+                      if (g.id !== group.id) onSwitchGroup(g.id)
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault()
+                      setGroupMenu({ x: e.clientX, y: e.clientY, group: g })
+                    }}
+                  >
+                    {g.name}
+                  </button>
+                ))}
+              </div>
+            )}
+            {/* 拾取模式的 webview 活动层是原生合成，永远压过 DOM 弹窗：开组管理弹窗前先退出拾取 */}
+            <button type="button" className="group-add" title={t('addGroupTip')} onClick={() => { engineRef.current?.exitPickMode(); onOpenAddGroup() }}>
               <PlusIcon />
               {t('addGroup')}
             </button>
@@ -1701,77 +2095,40 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
       </div>
       )}
 
-      {/* 对比组管理栏：页面内多组对比——标签页内切换组别（不改路由，2 组及以上显示）；
-          「新增对比组」已移入顶部横幅（端标签 / Figma 设计稿标签下方），标注、AI 结果、视图状态均按组隔离 */}
-      {!isAnnotateFullscreen && groups.length > 1 && (
-        <div className="group-bar">
-          {/* 组标题标签仅 2 组及以上显示（单组时页名即组名，无需重复）；
-              重命名 / 修改图片 / 删除收进标签右键菜单，不再展示独立按钮 */}
-          <div className="group-bar-tabs">
-            {groups.map((g) => (
-                <button
-                  key={g.id}
-                  type="button"
-                  className={`group-tab${g.id === group.id ? ' active' : ''}`}
-                  title={g.name}
-                  onClick={() => {
-                    if (g.id !== group.id) onSwitchGroup(g.id)
-                  }}
-                  onContextMenu={(e) => {
-                    e.preventDefault()
-                    setGroupMenu({ x: e.clientX, y: e.clientY, group: g })
-                  }}
-                >
-                  {g.name}
-                </button>
-              ))}
-          </div>
-        </div>
-      )}
+      {/* 对比组切换标签已并入顶部横幅（「新增对比组」左侧同一行）：切组不改路由，
+          标注、AI 结果、视图状态均按组隔离 */}
 
-      {/* 组标签右键菜单：重命名 / 修改图片·编辑链接（按组内已有资源显隐，可同时具备）/ 删除本组 */}
+      {/* 组标签右键菜单：重命名 / 修改图片（统一入口：选图 + Figma 链接采集 + 开发 URL 采集）/ 删除本组 */}
       {groupMenu && (
         <div className="ctx-menu" style={{ left: groupMenu.x, top: groupMenu.y }}>
           <button
             type="button"
             className="ctx-menu-item"
             onClick={() => {
+              engineRef.current?.exitPickMode()
               onOpenRenameGroup(groupMenu.group)
               setGroupMenu(null)
             }}
           >
             {t('ctxMenuRename')}
           </button>
-          {/* 修改图片：组内已有双图（manual 组 / 混合组）时显示 */}
-          {(groupMenu.group.designImagePath || groupMenu.group.screenshotPath) && (
-            <button
-              type="button"
-              className="ctx-menu-item"
-              onClick={() => {
-                onOpenEditImages(groupMenu.group)
-                setGroupMenu(null)
-              }}
-            >
-              {t('ctxMenuEditImages')}
-            </button>
-          )}
-          {/* 编辑链接：组内已有 Figma/开发链接（auto 组 / 混合组）时显示 */}
-          {(groupMenu.group.figmaUrl || groupMenu.group.devUrl) && (
-            <button
-              type="button"
-              className="ctx-menu-item"
-              onClick={() => {
-                onOpenEditLinks(groupMenu.group)
-                setGroupMenu(null)
-              }}
-            >
-              {t('ctxMenuEditLinks')}
-            </button>
-          )}
+          {/* 修改图片：统一弹窗（同新增对比组），任何组均可进入 */}
+          <button
+            type="button"
+            className="ctx-menu-item"
+            onClick={() => {
+              engineRef.current?.exitPickMode()
+              onOpenEditImages(groupMenu.group)
+              setGroupMenu(null)
+            }}
+          >
+            {t('ctxMenuEditImages')}
+          </button>
           <button
             type="button"
             className="ctx-menu-item danger"
             onClick={() => {
+              engineRef.current?.exitPickMode()
               onDeleteGroup(groupMenu.group)
               setGroupMenu(null)
             }}
@@ -1810,22 +2167,7 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
         </p>
       )}
 
-      {/* 聚焦查看提示条：画布只显示当前问题点位，可退出 */}
-      {focusIssue && (
-        <div className="aw-focus-bar">
-          <span>
-            {t('focusingOn', {
-              desc:
-                focusIssue.description.length > 32
-                  ? `${focusIssue.description.slice(0, 32)}…`
-                  : focusIssue.description
-            })}
-          </span>
-          <button type="button" onClick={() => setFocusIssue(null)}>
-            {t('exitFocus')}
-          </button>
-        </div>
-      )}
+      {/* 聚焦查看：画布直接定位高亮标注，顶部不再显示聚焦提示条 */}
 
       <div className="workbench-header">
         {/* 走查消息槽：采集/登录/完成等通知由 GroupWalkEngine 经 Portal 渲染到此处；
@@ -1852,69 +2194,11 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
         )}
         <div className="workbench-tools">
           <>
-              {!isOverlay && (
-                <label className="inline-label">
-                  <input
-                    type="checkbox"
-                    checked={syncScroll}
-                    onChange={(e) => setSyncScroll(e.target.checked)}
-                  />
-                  {t('syncScroll')}
-                </label>
+              {/* AI 识别进行中提示：工具行最左侧（视图模式按钮之前） */}
+              {aiRunningCount > 0 && (
+                <span className="walk-running-hint">{t('aiTaskRunning', { ns: 'autoWalkPanel' })}</span>
               )}
-              {mode === 'slider' && (
-                <>
-                  <label className="inline-label">
-                    {t('divider')}
-                    <input
-                      type="range"
-                      min={0}
-                      max={100}
-                      value={sliderPos}
-                      onChange={(e) => setSliderPos(Number(e.target.value))}
-                    />
-                  </label>
-                  <label className="inline-label">
-                    <input
-                      type="checkbox"
-                      checked={showDivider}
-                      onChange={(e) => setShowDivider(e.target.checked)}
-                    />
-                    {t('showDividerLabel')}
-                  </label>
-                </>
-              )}
-              <div className="inline-label zoom-label">
-                {t('zoom')}
-                <div className="zoom-stepper">
-                  <button
-                    type="button"
-                    className="zoom-step-btn"
-                    aria-label={t('zoomOut')}
-                    title={t('zoomOut')}
-                    disabled={zoom <= 0.25}
-                    onClick={() => setZoom((z) => Math.max(0.25, Math.round((z - 0.1) * 100) / 100))}
-                  >
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden>
-                      <path d="M5 12h14" />
-                    </svg>
-                  </button>
-                  <span className="zoom-step-val">{Math.round(zoom * 100)}%</span>
-                  <button
-                    type="button"
-                    className="zoom-step-btn"
-                    aria-label={t('zoomIn')}
-                    title={t('zoomIn')}
-                    disabled={zoom >= 3}
-                    onClick={() => setZoom((z) => Math.min(3, Math.round((z + 0.1) * 100) / 100))}
-                  >
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden>
-                      <path d="M12 5v14" />
-                      <path d="M5 12h14" />
-                    </svg>
-                  </button>
-                </div>
-              </div>
+              {/* 滑块模式：分割线直接在画布上拖动调整，顶部不再放滑杆/显隐开关 */}
               <div className="segmented">
                 {VIEW_MODES.map((m) => (
                   <button
@@ -1927,11 +2211,58 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
                   </button>
                 ))}
               </div>
+              {/* 缩放步进器：置于 Segmented 与全屏按钮之间；数值区支持按住左右拖动快速缩放，高度与 Segmented 严格等高（34px） */}
+              <div
+                className="zoom-stepper"
+                onPointerDown={(e) => {
+                  // +/- 按钮保留点击步进；其余区域（数值）按下即进入拖动调焦
+                  if ((e.target as HTMLElement).closest('.zoom-step-btn')) return
+                  zoomDragRef.current = { startX: e.clientX, startZoom: zoom }
+                  e.currentTarget.setPointerCapture(e.pointerId)
+                }}
+                onPointerMove={(e) => {
+                  const d = zoomDragRef.current
+                  if (!d) return
+                  setZoom(clampZoom(d.startZoom + (e.clientX - d.startX) / 100))
+                }}
+                onPointerUp={() => {
+                  if (!zoomDragRef.current) return
+                  zoomDragRef.current = null
+                  // 松手对齐 1%，避免残留小数与持久化值膨胀
+                  setZoom((z) => Math.round(z * 100) / 100)
+                }}
+                onPointerCancel={() => {
+                  zoomDragRef.current = null
+                }}
+              >
+                <button
+                  type="button"
+                  className="zoom-step-btn"
+                  aria-label={t('zoomOut')}
+                  title={t('zoomOut')}
+                  disabled={zoom <= 0.25}
+                  onClick={() => setZoom((z) => clampZoom(Math.round((z - 0.1) * 100) / 100))}
+                >
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden>
+                    <path d="M5 12h14" />
+                  </svg>
+                </button>
+                <span className="zoom-step-val" title={t('zoomDragHint')}>{Math.round(zoom * 100)}%</span>
+                <button
+                  type="button"
+                  className="zoom-step-btn"
+                  aria-label={t('zoomIn')}
+                  title={t('zoomIn')}
+                  disabled={zoom >= 3}
+                  onClick={() => setZoom((z) => clampZoom(Math.round((z + 0.1) * 100) / 100))}
+                >
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden>
+                    <path d="M12 5v14" />
+                    <path d="M5 12h14" />
+                  </svg>
+                </button>
+              </div>
           </>
-          {aiRunningCount > 0 && (
-            /* AI 识别进行中提示：与引擎消息槽同一行显示 */
-            <span className="walk-running-hint">{t('aiTaskRunning', { ns: 'autoWalkPanel' })}</span>
-          )}
           {/* 全屏标注模式：横幅右上操作以图标按钮形式并入工具行（Segmented 与全屏按钮之间），行为与横幅内一致 */}
           {isAnnotateFullscreen && (
             <>
@@ -2017,6 +2348,9 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
               ref={overlayPanelRef}
               className={`overlay-canvas-viewport ${panMode ? 'hand-pan' : ''} ${spaceHeld ? 'space-pan' : ''}`}
               onMouseDown={(e) => handlePanStart(e, 'overlay')}
+              onScroll={(e) => {
+                wbScrollRef.current = { left: e.currentTarget.scrollLeft, top: e.currentTarget.scrollTop }
+              }}
             >
               <div ref={overlayCanvasRef} className="overlay-canvas" style={{ width: `${zoom * 100}%` }}>
                 {designUrl && <img src={designUrl} alt={t('altDesign')} className="overlay-base" />}
@@ -2040,6 +2374,8 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
                     overlay
                     dataUrl={shotUrl}
                     alt={t('altShotAnnoLayer')}
+                    // 开发截图按设备像素比落盘：传采集逻辑宽把测量换算回 CSS px（手动上传图无此值按图物理像素）
+                    logicalWidth={group.shotViewportWidth}
                     issues={shotIssues}
                     tool={activeTool}
                     panMode={panMode}
@@ -2218,10 +2554,15 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
                       </button>
                       <button
                         type="button"
-                        className="panel-hist-btn"
-                        onClick={() => engineRef.current?.startPickElement()}
+                        className={`panel-hist-btn ${pickingActive ? 'active' : ''}`}
+                        onClick={() => {
+                          // 开关式拾取：未拾取 → 开始；拾取中 → 取消（等同页内 ESC）
+                          if (pickingActive) engineRef.current?.cancelPickElement()
+                          else engineRef.current?.startPickElement()
+                        }}
                         title={t('walkPickElement', { ns: 'autoWalkPanel' })}
                         aria-label={t('walkPickElement', { ns: 'autoWalkPanel' })}
+                        aria-pressed={pickingActive}
                       >
                         <PickElementIcon />
                       </button>
@@ -2244,7 +2585,13 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
                 {shotUrl && (
                   <button
                     className="panel-upload"
-                    onClick={() => handleReupload('screenshot')}
+                    onClick={() => {
+                      // 统一弹二选一菜单（上传本地图 / URL 采集）：URL 组选采集时预填上次链接，可改后重采
+                      // 拾取激活时先退出：网页视图 overlay 收起，避免残留层与弹窗叠加
+                      engineRef.current?.exitPickMode()
+                      setReupShotErr('')
+                      setReupShotOpen(true)
+                    }}
                     title={t('reuploadShotTitle')}
                   >
                     {t('reupload')}
@@ -2257,11 +2604,42 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
                 onScroll={() => handleScroll('shot')}
                 onMouseDown={(e) => handlePanStart(e, 'shot')}
               >
-                {shotUrl && (
+                {devCapUrl && (capBusy === 'dev' || !!capErr) ? (
+                  <div className="canvas-empty">
+                    <div className="cw-cap-wrap">
+                      <div className="cw-capture-live">
+                        <DevShotCapturer
+                          key={devCapNonce}
+                          ref={capturerRef}
+                          devUrl={devCapUrl}
+                          viewportWidth={devVp.width}
+                          designHeight={devVp.height}
+                          onCaptured={handleShotCaptured}
+                          onFail={handleShotFailed}
+                        />
+                      </div>
+                      {capBusy === null && (
+                        <p className="cw-cap-foot">
+                          {capErr && <span className="cw-cap-err">{capErr}</span>}
+                          {capErr && (
+                            <button type="button" className="btn-bare gc-dev-retry" onClick={retryShot}>
+                              {t('capRetry')}
+                            </button>
+                          )}
+                          <button type="button" className="btn-bare cw-cap-cancel" onClick={cancelShotCapture}>
+                            {t('capCancel')}
+                          </button>
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                ) : shotUrl ? (
                   <div style={{ width: `${zoom * 100}%` }}>
                     <AnnotationCanvas
                       dataUrl={shotUrl}
                       alt="开发截图"
+                      // 开发截图按设备像素比落盘：传采集逻辑宽把测量换算回 CSS px（手动上传图无此值按图物理像素）
+                      logicalWidth={group.shotViewportWidth}
                       issues={shotIssues}
                       tool={activeTool}
                       panMode={panMode}
@@ -2281,13 +2659,18 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
                       onPickerPixel={pickerSyncActive ? (p) => setPickerPixel(p ? { ...p, from: 'screenshot' } : null) : undefined}
                     />
                   </div>
-                )}
-                {!shotUrl && (
+                ) : (
                   <div className="canvas-empty">
                     <button
                       type="button"
                       className="canvas-upload-btn"
-                      onClick={() => void handleReupload('screenshot')}
+                      onClick={() => {
+                        // 统一弹二选一菜单（上传本地图 / URL 采集）：URL 组选采集时预填上次链接，可改后重采
+                        // 拾取激活时先退出：网页视图 overlay 收起，避免残留层与弹窗叠加
+                        engineRef.current?.exitPickMode()
+                        setReupShotErr('')
+                        setReupShotOpen(true)
+                      }}
                     >
                       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
                         <path d="M12 16V4" />
@@ -2309,7 +2692,6 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
             onHighlight={handleFlash}
             onEdit={(issue) => setEditingIssue(issue)}
             onReverify={openReverify}
-            onAdd={handleQuickAdd}
             onClose={() => setDrawerOpen(false)}
             specMenuOn={specMenuOn}
           />
@@ -2325,7 +2707,10 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
             group={group}
             issues={issues ?? []}
             shotSlotRef={shotRef}
+            zoom={zoom}
+            onPickingChange={setPickingActive}
             onEditIssue={setEditingIssue}
+            onEditIssueWait={openIssueEditorWait}
             autoStart={walkAutoStart}
           />
         )}
@@ -2333,31 +2718,40 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
 
       <div className="anno-toolbar-wrap">
           <div className="anno-toolbar">
-            {TOOLS.map((t) => (
+            {TOOLS.map((ti) => (
               <button
-                key={t.value}
+                key={ti.value}
                 type="button"
-                className={`anno-tool ${tool === t.value ? 'active' : ''}`}
-                onClick={() => setTool(t.value)}
+                className={`anno-tool ${tool === ti.value ? 'active' : ''}`}
+                onClick={() => setTool(ti.value)}
               >
-                <ToolIcon name={t.value} />
-                {t.label}
+                <ToolIcon name={ti.value} />
+                {ti.label}
+                {/* 吸色激活时内嵌「同步取样」开关：点主体选工具，点开关切同步，不再独立占位 */}
+                {ti.value === 'picker' && tool === 'picker' && (
+                  <span
+                    className={`picker-sync${pickerSync ? ' on' : ''}`}
+                    role="switch"
+                    aria-checked={pickerSync}
+                    title={t('pickerSyncHint')}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      setPickerSync((v) => !v)
+                    }}
+                  >
+                    {t('pickerSync')}
+                    <span className="ps-track" aria-hidden>
+                      <span className="ps-knob" />
+                    </span>
+                  </span>
+                )}
               </button>
             ))}
-            {/* 取色同步开关：仅吸色工具激活时出现，激活态=双图同步取色 */}
-            {tool === 'picker' && (
-              <button
-                type="button"
-                className={`anno-tool${pickerSync ? ' active' : ''}`}
-                title={t('pickerSyncHint')}
-                onClick={() => setPickerSync((v) => !v)}
-              >
-                {t('pickerSync')}
-              </button>
-            )}
           </div>
           <p className="anno-toolbar-hint">
-            {TOOLS.find((t) => t.value === tool)?.hint}
+            {tool === 'picker'
+              ? t(pickerSync ? 'toolPickerHintSync' : 'toolPickerHint')
+              : TOOLS.find((ti) => ti.value === tool)?.hint}
             {t('toolbarHintSuffix')}
           </p>
         </div>
@@ -2388,9 +2782,20 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
         <IssueEditorModal
           mode="edit"
           issue={editingIssue}
+          no={issueNos.get(editingIssue.id)}
           onSave={handleUpdate}
           onDelete={handleDelete}
-          onCancel={() => setEditingIssue(null)}
+          onCancel={() => {
+            // 拾取桥接期间（openIssueEditorWait 等待关闭中）取消 = 丢弃刚落的临时标注：
+            // 拾取流程先落库再弹窗补充说明，取消应整体撤销，否则元素上残留标注框；
+            // 常规编辑（非桥接）取消仅关闭弹窗。删除完成后再置空（引擎在弹窗关闭后复查
+            // 存在性校正 saved 计数，需保证删除已生效）
+            if (editorCloseResolveRef.current && editingIssue) {
+              void db.issues.delete(editingIssue.id).then(() => setEditingIssue(null))
+              return
+            }
+            setEditingIssue(null)
+          }}
         />
       )}
 
@@ -2423,12 +2828,17 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
           }}
           onCancel={() => setEditPageOpen(false)}
           onDelete={async () => {
-            const ok = await confirmDialog({ message: tr('deletePageConfirm', 'pageGrid', { name: page.pageName }), tone: 'danger' })
-            if (!ok) return
-            await softDeletePages([page.id])
+            const choice = await confirmDialog({
+              message: tr('deletePageConfirm', 'pageGrid', { name: page.pageName }),
+              tone: 'danger',
+              permanent: true
+            })
+            if (choice === 'cancel') return
+            if (choice === 'permanent') await permanentlyDeleteWalkPages([page.id], true)
+            else await softDeletePages([page.id])
             setEditPageOpen(false)
             navigate(backTarget)
-            showToast(tr('movedToTrash', 'common'), { tone: 'info' })
+            showToast(tr(choice === 'permanent' ? 'deletedForever' : 'movedToTrash', 'common'), { tone: 'info' })
           }}
         />
       )}
@@ -2465,7 +2875,7 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
                 type="button"
                 className="reup-opt"
                 disabled={reupDesignBusy}
-                onClick={() => void handleFigmaReupload()}
+                onClick={() => setFigmaLinkOpen(true)}
               >
                 <span className="reup-opt-name">{t('reupDesignFigma')}</span>
                 <span className="reup-opt-hint">{t('reupDesignFigmaHint')}</span>
@@ -2477,19 +2887,88 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
         </div>
       )}
 
+      {/* 开发截图重新上传弹窗：二选一（本地文件 / 开发 URL 采集），与设计稿弹窗同构 */}
+      {reupShotOpen && (
+        <div className="modal-mask" onClick={() => setReupShotOpen(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <h3>{t('reupShotTitle')}</h3>
+            <div className="reup-opts">
+              <button
+                type="button"
+                className="reup-opt"
+                onClick={() => {
+                  setReupShotOpen(false)
+                  void handleReupload('screenshot')
+                }}
+              >
+                <span className="reup-opt-name">{t('reupShotLocal')}</span>
+                <span className="reup-opt-hint">{t('reupShotLocalHint')}</span>
+              </button>
+              <button
+                type="button"
+                className="reup-opt"
+                onClick={() => {
+                  setReupShotOpen(false)
+                  // 始终弹 URL 输入弹窗：回填上次使用的开发 URL，可修改后重新采集
+                  setDevLinkOpen(true)
+                }}
+              >
+                <span className="reup-opt-name">{t('reupShotUrl')}</span>
+                <span className="reup-opt-hint">{t('reupShotUrlHint')}</span>
+              </button>
+            </div>
+            {reupShotErr && <p className="reup-err">{reupShotErr}</p>}
+          </div>
+        </div>
+      )}
+
+      {/* Figma 链接输入弹窗（重新上传设计稿的 Figma 入口触发）：链接按组独立，叠于重传弹窗之上 */}
+      {figmaLinkOpen && (
+        <LinkInputModal
+          title={t('linkFigmaTitle')}
+          desc={t('linkFigmaDesc')}
+          placeholder={t('linkFigmaPlaceholder')}
+          scheme="https"
+          initialValue={(group.figmaUrl ?? page?.figmaUrl ?? '').trim()}
+          confirmText={t('linkConfirm')}
+          cancelText={t('cancel', { ns: 'common' })}
+          onConfirm={confirmFigmaLink}
+          onCancel={() => setFigmaLinkOpen(false)}
+        />
+      )}
+
+      {/* 开发 URL 链接输入弹窗（工作台空槽/重新上传入口触发） */}
+      {devLinkOpen && (
+        <LinkInputModal
+          title={t('linkDevTitle')}
+          desc={t('linkDevDesc')}
+          placeholder={t('linkDevPlaceholder')}
+          scheme="http"
+          initialValue={(group.devUrl ?? '').trim()}
+          confirmText={t('linkConfirm')}
+          cancelText={t('cancel', { ns: 'common' })}
+          onConfirm={confirmDevLink}
+          onCancel={() => setDevLinkOpen(false)}
+        />
+      )}
+
       {skillPickOpen && (
         <SkillPickModal
           skills={skills}
           initial={pickedSkillIds}
           regions={regions.map((r) => ({ id: r.id }))}
           targetedAvailable
+          groups={groups.map((g) => ({ id: g.id, name: g.name }))}
+          currentGroupId={group.id}
           onCancel={() => setSkillPickOpen(false)}
-          onConfirm={(ids, targeted) => {
+          onConfirm={(ids, targeted, groupIds) => {
             setPickedSkillIds(ids)
             setSkillPickOpen(false)
-            // 勾选定点模式：按画板上框选的全部 AI 定点区走查；否则走原有全图识别（两套逻辑互不影响）
+            // 勾选定点模式：按画板上框选的全部 AI 定点区走查（仅当前组）；否则按勾选的组识别——
+            // 单当前组走原有全图识别，多组/他组走串行逐组识别（两套逻辑互不影响）
             if (targeted) void runRegionAnalysis(regions.map((r) => r.id), ids)
-            else void runAIAnnotate(ids)
+            else if (groupIds.length === 1 && groupIds[0] === group.id) void runAIAnnotate(ids)
+            else void runAIAnnotateGroups(groupIds, ids)
           }}
         />
       )}
@@ -2512,13 +2991,16 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
   )
 }
 
-/** AI 识别前的技能选择弹窗：SkillHub 技能多选，确认后作为走查指引注入；
+/** AI 识别弹窗：第一部分选择 AI 走查的页面（多组对比时可勾选要对哪些组识别，单组不显示）；
+ *  第二部分选择走查技能：SkillHub 技能多选，确认后作为走查指引注入；
  *  可勾选「根据手动标注区域进行对比走查」进入定点分析模式：只校验画板上框选的全部区域，不做全图识别（无需自选区域） */
 function SkillPickModal({
   skills,
   initial,
   regions,
   targetedAvailable,
+  groups,
+  currentGroupId,
   onConfirm,
   onCancel
 }: {
@@ -2528,13 +3010,19 @@ function SkillPickModal({
   regions: { id: string }[]
   /** 是否展示定点分析入口：仅画布视图（区域框只在手动双图上创建） */
   targetedAvailable: boolean
-  onConfirm: (ids: string[], targeted: boolean) => void
+  /** 页面全部对比组：多于 1 组时顶部显示「选择 AI 走查的页面」勾选区（单组不显示） */
+  groups: { id: string; name: string }[]
+  /** 默认勾选的当前组 */
+  currentGroupId: string
+  onConfirm: (ids: string[], targeted: boolean, groupIds: string[]) => void
   onCancel: () => void
 }) {
   const { t } = useTranslation('compareWorkbench')
   const [picked, setPicked] = useState<string[]>(initial)
   /** 定点分析模式：勾选后只校验画板上框选的全部 AI 定点区，不做全图识别 */
   const [targeted, setTargeted] = useState(false)
+  /** 选中的走查组（默认当前组；仅多组时显示勾选区，定点模式固定分析当前组不受此影响） */
+  const [pickedGroups, setPickedGroups] = useState<string[]>([currentGroupId])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -2547,9 +3035,13 @@ function SkillPickModal({
   const toggle = (id: string): void =>
     setPicked((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
 
+  const toggleGroup = (id: string): void =>
+    setPickedGroups((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
+
   const confirm = () => {
     if (targeted && !regions.length) return
-    onConfirm(picked, targeted)
+    if (!targeted && !pickedGroups.length) return
+    onConfirm(picked, targeted, pickedGroups)
   }
 
   return (
@@ -2557,6 +3049,32 @@ function SkillPickModal({
       <div className="modal">
         <h3>{t('skillPickTitle')}</h3>
         <p className="settings-desc">{t('skillPickDesc')}</p>
+        {/* 第一部分：选择 AI 走查的页面（对比组）。单组对比时不显示；多组时可勾选要对哪些组识别（默认当前组） */}
+        {groups.length > 1 && (
+          <>
+            <div className="skill-pick-section">
+              <span>{t('aiPickGroupsTitle')}</span>
+            </div>
+            {/* 横向流式 chips：多组时只占 1~2 行，避免纵向撑高弹窗 */}
+            <div className="ai-group-chips">
+              {groups.map((g) => {
+                const active = pickedGroups.includes(g.id)
+                return (
+                  <button
+                    key={g.id}
+                    type="button"
+                    className={`ai-group-chip ${active ? 'active' : ''}`}
+                    onClick={() => toggleGroup(g.id)}
+                  >
+                    <span className="ai-group-chip-check">{active ? '✓' : ''}</span>
+                    {g.name}
+                  </button>
+                )
+              })}
+            </div>
+            {targeted && <p className="settings-desc walk-opt-hint">{t('aiPickGroupsTargetedHint')}</p>}
+          </>
+        )}
         {/* 定点分析入口：有区域框时可勾选，勾选即按画板上全部 AI 定点区走查；无区域时置灰并提示先框选 */}
         {targetedAvailable && (
           <button
@@ -2607,14 +3125,16 @@ function SkillPickModal({
           </button>
           <button
             className="btn-primary"
-            disabled={targeted && !regions.length}
+            disabled={(targeted && !regions.length) || (!targeted && !pickedGroups.length)}
             onClick={confirm}
           >
             {targeted
               ? t('startTargeted', { n: regions.length })
-              : picked.length
-                ? t('startWalkthrough')
-                : t('walkWithoutSkill')}
+              : pickedGroups.length > 1
+                ? t('startGroups', { n: pickedGroups.length })
+                : picked.length
+                  ? t('startWalkthrough')
+                  : t('walkWithoutSkill')}
           </button>
         </div>
       </div>
@@ -2670,7 +3190,9 @@ function RunningConfirmModal({
 function useImageSlots() {
   const { t } = useTranslation('compareWorkbench')
   const [design, setDesign] = useState<{ relativePath: string; dataUrl?: string } | null>(null)
-  const [screenshot, setScreenshot] = useState<{ relativePath: string; dataUrl?: string } | null>(null)
+  const [screenshot, setScreenshot] = useState<{ relativePath: string; dataUrl?: string; viewportWidth?: number } | null>(
+    null
+  )
   /** 拖拽悬停中的上传位（design / screenshot），用于高亮边框 */
   const [dragTarget, setDragTarget] = useState<'' | 'design' | 'screenshot'>('')
   const [err, setErr] = useState('')
@@ -2751,7 +3273,8 @@ function GroupImageCell({
   slots,
   target,
   label,
-  capture
+  capture,
+  live
 }: {
   slots: ReturnType<typeof useImageSlots>
   target: 'design' | 'screenshot'
@@ -2759,6 +3282,8 @@ function GroupImageCell({
   /** 槽位采集入口（可选）：如「Figma 自动采集 / 开发 URL 采集」，点击弹链接输入弹窗确认后采集；
    *  locked=前置条件未满足（视觉弱化但可点击，由 onClick 给提示） */
   capture?: { label: string; busy?: boolean; locked?: boolean; title?: string; onClick: () => void }
+  /** 槽位实时采集画面（可选）：开发 URL 采集进行中嵌入本框内显示（采到图后随空槽位收起） */
+  live?: ReactNode
 }) {
   const { t } = useTranslation('compareWorkbench')
   const img = target === 'design' ? slots.design : slots.screenshot
@@ -2796,6 +3321,8 @@ function GroupImageCell({
         {capBtn}
       </div>
       <span className="upload-hint">{t('groupUploadHint')}</span>
+      {/* 开发 URL 采集进行中：实时画面嵌入本框内（替代整行外置预览） */}
+      {live && <div className="gc-live">{live}</div>}
       {img && (
         <div className="image-preview">
           <img src={img.dataUrl} alt={label} draggable={false} />
@@ -2820,11 +3347,14 @@ function GroupImageCell({
 function CreateCompareGroupModal({
   pageId,
   defaultName,
+  existingNames,
   onCreated,
   onCancel
 }: {
   pageId: string
   defaultName: string
+  /** 本页已有组名集合：创建时组名互斥校验 */
+  existingNames: string[]
   onCreated: (groupId: string) => void
   onCancel: () => void
 }) {
@@ -2832,6 +3362,9 @@ function CreateCompareGroupModal({
   const slots = useImageSlots()
   const [name, setName] = useState(defaultName)
   const [creating, setCreating] = useState(false)
+  /** 组名校验错误：红边框高亮输入框 + 内联提示（随输入即时消除）；shaking 控制一次性抖动 */
+  const [nameErr, setNameErr] = useState('')
+  const [shaking, setShaking] = useState(false)
   /** 已确认的采集来源链接（创建时随组落库，供画布重新采集与自动走查） */
   const [figmaUrl, setFigmaUrl] = useState('')
   const [devUrl, setDevUrl] = useState('')
@@ -2863,6 +3396,7 @@ function CreateCompareGroupModal({
     if (capBusy) return
     setCapBusy('figma')
     setCapErr('')
+    armCapGuard()
     void (async () => {
       try {
         const size = await fetchFrameSize(url)
@@ -2874,6 +3408,7 @@ function CreateCompareGroupModal({
       } catch (e) {
         setCapErr(e instanceof Error ? e.message : String(e))
       } finally {
+        disarmCapGuard()
         setCapBusy(null)
       }
     })()
@@ -2890,26 +3425,52 @@ function CreateCompareGroupModal({
   const confirmDevLink = (url: string): void => {
     setLinkModal(null)
     setDevUrl(url)
+    startDevCapture(url)
+  }
+
+  /** 启动开发采集：占用采集互斥位后按设计稿槽位图片实际尺寸还原视口（@2x 稿除以画板
+      逻辑宽换算；读不到回退画板尺寸 → 1440），挂载采集器 */
+  const capGuardRef = useRef<number | null>(null)
+  const disarmCapGuard = (): void => {
+    if (capGuardRef.current !== null) {
+      window.clearTimeout(capGuardRef.current)
+      capGuardRef.current = null
+    }
+  }
+  // 采集保险丝：任何原因导致的挂起（如登录页拦截未触发回调）2 分钟后强制释放互斥位，避免保存永久禁用
+  const armCapGuard = (): void => {
+    disarmCapGuard()
+    capGuardRef.current = window.setTimeout(() => {
+      capGuardRef.current = null
+      setCapErr(t('capTimeout'))
+      setCapBusy(null)
+    }, CAPTURE_GUARD_MS)
+  }
+  useEffect(() => disarmCapGuard, [])
+  const startDevCapture = (raw: string): void => {
     setCapBusy('dev')
     setCapErr('')
+    armCapGuard()
     void (async () => {
-      let width = frameSizeRef.current?.width || 1440
-      let height = frameSizeRef.current?.height || undefined
-      if (!frameSizeRef.current && figmaUrl.trim()) {
-        try {
-          const size = await fetchFrameSize(figmaUrl.trim())
-          if (size?.width) {
-            width = size.width
-            height = size.height || undefined
-          }
-        } catch {
-          // 画板尺寸读取失败时按缺省视口采集
-        }
-      }
-      setDevVp({ width, height })
-      setDevCapUrl(resolveDevUrl(url) ?? url)
+      const vp = await resolveDevViewport({
+        designDataUrl: slots.design?.dataUrl ?? null,
+        figmaUrl: figmaUrl.trim() || null,
+        cachedFrame: frameSizeRef.current
+      })
+      setDevVp(vp)
+      setDevCapUrl(resolveDevUrl(raw) ?? raw)
       setDevCapNonce((n) => n + 1)
     })()
+  }
+
+  /** 重新采集：总是弹链接输入框（预填上次链接），可改 URL 后重采 */
+  const redoDevCapture = (): void => {
+    if (capBusy) return
+    if (!slots.design) {
+      showToast(t('capNeedDesignFirst'))
+      return
+    }
+    setLinkModal('dev')
   }
 
   /** 开发页采集成功：落盘并回填开发截图槽位（采集器随后随槽位有图而收起） */
@@ -2917,12 +3478,14 @@ function CreateCompareGroupModal({
     void (async () => {
       try {
         const rel = await window.electronAPI.saveDataUrl(result.dataUrl)
-        slots.setScreenshot({ relativePath: rel, dataUrl: result.dataUrl })
+        // 槽位记录采集逻辑宽（CSS px），保存时随组落库供测量换算回逻辑尺寸
+        slots.setScreenshot({ relativePath: rel, dataUrl: result.dataUrl, viewportWidth: result.viewport.width })
         slots.setErr('')
         setCapErr('')
       } catch (e) {
         setCapErr(e instanceof Error ? e.message : String(e))
       } finally {
+        disarmCapGuard()
         setCapBusy(null)
       }
     })()
@@ -2930,6 +3493,7 @@ function CreateCompareGroupModal({
 
   /** 开发页采集失败：展示错误并保留采集器（可重试） */
   const handleShotFailed = (message: string): void => {
+    disarmCapGuard()
     setCapErr(message)
     setCapBusy(null)
   }
@@ -2938,6 +3502,7 @@ function CreateCompareGroupModal({
   const retryShot = (): void => {
     setCapErr('')
     setCapBusy('dev')
+    armCapGuard()
     setDevCapNonce((n) => n + 1)
   }
 
@@ -2945,7 +3510,14 @@ function CreateCompareGroupModal({
   const create = async () => {
     const trimmed = name.trim()
     if (!trimmed) {
-      slots.setErr(t('groupNeedName'))
+      setNameErr(t('groupNeedName'))
+      setShaking(true)
+      return
+    }
+    // 组名与本页其他组互斥：重复时红框高亮输入框并停留弹窗
+    if (existingNames.includes(trimmed)) {
+      setNameErr(t('groupCreateDuplicate'))
+      setShaking(true)
       return
     }
     if (!slots.design || !slots.screenshot) {
@@ -2963,6 +3535,8 @@ function CreateCompareGroupModal({
         name: trimmed,
         designImagePath: slots.design.relativePath,
         screenshotPath: slots.screenshot.relativePath,
+        // 开发页采集的截图记录逻辑宽（本地上传无此值 → 测量按图物理像素）
+        ...(slots.screenshot.viewportWidth ? { shotViewportWidth: slots.screenshot.viewportWidth } : {}),
         ...(fig ? { figmaUrl: fig } : {}),
         ...(dev ? { devUrl: resolveDevUrl(dev) ?? dev } : {}),
         createdAt: Date.now()
@@ -2980,21 +3554,48 @@ function CreateCompareGroupModal({
       <div className="modal group-slots-modal" onClick={(e) => e.stopPropagation()}>
         <h3>{t('groupCreateTitle')}</h3>
         <p className="settings-desc">{t('groupCreateUnifiedDesc')}</p>
-        <div className="field-row" style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
-          <label className="field-label" style={{ minWidth: 70 }}>
+        <div className="field-row" style={{ display: 'flex', alignItems: 'flex-start', gap: 12, marginBottom: 12 }}>
+          <label className="field-label" style={{ minWidth: 70, marginTop: 8 }}>
             {t('groupNameLabel')}
           </label>
-          <input
-            className="input"
-            value={name}
-            autoFocus
-            maxLength={60}
-            onChange={(e) => {
-              setName(e.target.value)
-              slots.setErr('')
-            }}
-            placeholder={t('groupNamePlaceholder')}
-          />
+          <div className="gc-name-field">
+            <input
+              className={`input${nameErr ? ' is-invalid' : ''}${shaking ? ' is-shaking' : ''}`}
+              value={name}
+              autoFocus
+              maxLength={60}
+              onChange={(e) => {
+                const v = e.target.value
+                setName(v)
+                // 实时查重名：与已有组重复立即红框提示（抖动仅提交时触发）
+                const trimmed = v.trim()
+                setNameErr(trimmed && existingNames.includes(trimmed) ? t('groupCreateDuplicate') : '')
+                slots.setErr('')
+              }}
+              onAnimationEnd={() => setShaking(false)}
+              placeholder={t('groupNamePlaceholder')}
+            />
+            {nameErr && (
+              <p className="gc-name-err" role="alert">
+                <svg
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden
+                >
+                  <circle cx="12" cy="12" r="10" />
+                  <line x1="12" y1="8" x2="12" y2="12" />
+                  <line x1="12" y1="16" x2="12.01" y2="16" />
+                </svg>
+                {nameErr}
+              </p>
+            )}
+          </div>
         </div>
         <div className="field-row" style={{ display: 'flex', alignItems: 'stretch', gap: 12, marginBottom: 12 }}>
           <GroupImageCell
@@ -3016,35 +3617,29 @@ function CreateCompareGroupModal({
             target="screenshot"
             label={t('groupShotLabel')}
             capture={{
-              label: capBusy === 'dev' ? t('gcCapturing') : t('gcCapDev'),
+              label: capBusy === 'dev' ? t('gcCapturing') : slots.screenshot ? t('gcCapRedo') : t('gcCapDev'),
               busy: capBusy === 'dev',
               // 开发页采集依赖设计稿基准（视口对齐/长图高度）：未采集设计稿时锁定并提示
               locked: !slots.design,
               title: devUrl.trim() || undefined,
-              onClick: () => {
-                if (capBusy) return
-                if (!slots.design) {
-                  showToast(t('capNeedDesignFirst'))
-                  return
-                }
-                setLinkModal('dev')
-              }
+              onClick: redoDevCapture
             }}
+            live={
+              /* 开发 URL 采集进行中/失败待重试：实时画面嵌入开发截图框内（完成回填后收起，重采时重新展开） */
+              devCapUrl && (capBusy === 'dev' || !!capErr) ? (
+                <DevShotCapturer
+                  key={devCapNonce}
+                  ref={capturerRef}
+                  devUrl={devCapUrl}
+                  viewportWidth={devVp.width}
+                  designHeight={devVp.height}
+                  onCaptured={handleShotCaptured}
+                  onFail={handleShotFailed}
+                />
+              ) : undefined
+            }
           />
         </div>
-        {devCapUrl && !slots.screenshot && (
-          <div className="gc-preview">
-            <DevShotCapturer
-              key={devCapNonce}
-              ref={capturerRef}
-              devUrl={devCapUrl}
-              viewportWidth={devVp.width}
-              designHeight={devVp.height}
-              onCaptured={handleShotCaptured}
-              onFail={handleShotFailed}
-            />
-          </div>
-        )}
         {(capErr || slots.err) && (
           <p className="gc-error">
             {capErr || slots.err}
@@ -3060,7 +3655,7 @@ function CreateCompareGroupModal({
           <button type="button" className="btn-secondary" onClick={onCancel} disabled={creating}>
             {tr('cancel', 'common')}
           </button>
-          <button type="button" className="btn-primary" onClick={() => void create()} disabled={creating}>
+          <button type="button" className="btn-primary" onClick={() => void create()} disabled={creating || !!capBusy}>
             {creating ? t('groupCreating') : t('groupCreateBtn')}
           </button>
         </div>
@@ -3082,63 +3677,151 @@ function CreateCompareGroupModal({
   )
 }
 
-/** ===== 修改对比组图片弹窗：组标签右键菜单「修改图片」触发；预填当前组双图，保存更新组记录 ===== */
+/** ===== 修改对比组图片弹窗（统一入口）：组标签右键菜单触发；预填当前组双图与来源链接，
+ *  支持选择图片 / Figma 链接采集（设计稿）/ 开发 URL 采集（开发截图），保存更新组记录 ===== */
 function GroupEditImagesModal({ group, onCancel }: { group: CompareGroup; onCancel: () => void }) {
   const { t } = useTranslation('compareWorkbench')
   const slots = useImageSlots()
   const [saving, setSaving] = useState(false)
-  /** Heron 标注包（zip）导入：解析中禁用按钮；多画板时弹层选择后落设计稿槽位 */
-  const [heronBusy, setHeronBusy] = useState(false)
-  const [heronPending, setHeronPending] = useState<HeronPackage | null>(null)
-  const heronInputRef = useRef<HTMLInputElement>(null)
+  /** 组内已有来源链接（编辑保存时随图更新；仅换图则保持原值） */
+  const [figmaUrl, setFigmaUrl] = useState(group.figmaUrl ?? '')
+  const [devUrl, setDevUrl] = useState(group.devUrl ?? '')
+  /** 链接输入弹窗目标：figma=设计稿 / dev=开发截图 */
+  const [linkModal, setLinkModal] = useState<'figma' | 'dev' | null>(null)
+  /** 进行中的采集目标（按钮回显「采集中…」，双采集互斥） */
+  const [capBusy, setCapBusy] = useState<'figma' | 'dev' | null>(null)
+  const [capErr, setCapErr] = useState('')
+  /** Figma 画板尺寸：设计稿采集时记录，开发采集对齐视口宽与整页基准高 */
+  const frameSizeRef = useRef<{ width: number; height: number } | null>(null)
+  /** 开发页采集器挂载 URL + 重挂载计数（同链接重采经 key 强制重新采集） */
+  const [devCapUrl, setDevCapUrl] = useState('')
+  const [devCapNonce, setDevCapNonce] = useState(0)
+  const [devVp, setDevVp] = useState<{ width: number; height?: number }>({ width: 1440 })
+  const capturerRef = useRef<DevShotCapturerHandle | null>(null)
 
-  /** Heron 解析错误 → 提示文案（复用自动走查 ns 的错误语） */
-  const heronErrMsg = (e: unknown) => {
-    const code = e instanceof HeronParseError ? e.code : 'bad-zip'
-    if (code === 'not-heron') return t('heronErrNotHeron', { ns: 'autoWalkPanel' })
-    if (code === 'no-frame') return t('heronErrNoFrame', { ns: 'autoWalkPanel' })
-    if (code === 'png-missing') return t('heronErrPngMissing', { ns: 'autoWalkPanel' })
-    return t('heronErrBadZip', { ns: 'autoWalkPanel' })
-  }
-
-  /** 画板落设计稿槽位：底图存盘写入组设计稿，图层树/1x 尺寸写入共享缓存（走查引擎结构化比对按路径复用） */
-  const applyHeronFrame = async (pkg: HeronPackage, frame: HeronFrameOption) => {
-    slots.setErr('')
-    try {
-      const data = extractHeronFrame(pkg, frame.id)
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader()
-        reader.onload = () => resolve(reader.result as string)
-        reader.onerror = () => reject(new Error('read png failed'))
-        reader.readAsDataURL(new Blob([data.png], { type: 'image/png' }))
-      })
-      const relPath = await window.electronAPI.saveImage(await (await fetch(dataUrl)).arrayBuffer(), 'png')
-      heronFrameCache.set(relPath, { designRoot: data.designRoot, frameSize: data.frameSize })
-      writeHeronFrameMeta({ path: relPath, size: data.frameSize })
-      imageDataUrlCache.set(relPath, dataUrl)
-      slots.setDesign({ relativePath: relPath, dataUrl })
-      setHeronPending(null)
-    } catch (e) {
-      slots.setErr(heronErrMsg(e))
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      // 链接弹窗打开 / 采集中禁用 ESC：避免误触中断输入或采集
+      if (linkModal || capBusy) return
+      if (e.key === 'Escape') onCancel()
     }
-  }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onCancel, linkModal, capBusy])
 
-  /** 解析 Heron 标注包 zip：单画板直接落到设计稿槽位，多画板弹层选择 */
-  const handleHeronZip = async (file: File) => {
-    setHeronBusy(true)
-    slots.setErr('')
-    try {
-      const pkg = await parseHeronZip(await file.arrayBuffer())
-      if (pkg.frames.length === 1) {
-        await applyHeronFrame(pkg, pkg.frames[0])
-      } else {
-        setHeronPending(pkg)
+  /** Figma 自动采集：预读画板尺寸（校验链接 + 记录视口基准）→ 拉图落盘 → 回填设计稿槽位 */
+  const captureDesign = (url: string): void => {
+    if (capBusy) return
+    setCapBusy('figma')
+    setCapErr('')
+    armCapGuard()
+    void (async () => {
+      try {
+        const size = await fetchFrameSize(url)
+        if (size?.width) frameSizeRef.current = { width: size.width, height: size.height ?? 0 }
+        const dataUrl = await fetchDesignShot(url)
+        const rel = await window.electronAPI.saveDataUrl(dataUrl)
+        slots.setDesign({ relativePath: rel, dataUrl })
+        slots.setErr('')
+      } catch (e) {
+        setCapErr(e instanceof Error ? e.message : String(e))
+      } finally {
+        disarmCapGuard()
+        setCapBusy(null)
       }
-    } catch (e) {
-      slots.setErr(heronErrMsg(e))
-    } finally {
-      setHeronBusy(false)
+    })()
+  }
+
+  /** 链接弹窗确认（Figma）：记录来源链接并立即采集 */
+  const confirmFigmaLink = (url: string): void => {
+    setLinkModal(null)
+    setFigmaUrl(url)
+    captureDesign(url)
+  }
+
+  /** 链接弹窗确认（开发页）：记录来源链接，视口对齐画板尺寸（缺省读组内 Figma / 1440）后挂载采集器 */
+  const confirmDevLink = (url: string): void => {
+    setLinkModal(null)
+    setDevUrl(url)
+    startDevCapture(url)
+  }
+
+  /** 启动开发采集：占用采集互斥位后按设计稿槽位图片实际尺寸还原视口（@2x 稿除以画板
+      逻辑宽换算；读不到回退画板尺寸 → 1440），挂载采集器 */
+  const capGuardRef = useRef<number | null>(null)
+  const disarmCapGuard = (): void => {
+    if (capGuardRef.current !== null) {
+      window.clearTimeout(capGuardRef.current)
+      capGuardRef.current = null
     }
+  }
+  // 采集保险丝：任何原因导致的挂起（如登录页拦截未触发回调）2 分钟后强制释放互斥位，避免保存永久禁用
+  const armCapGuard = (): void => {
+    disarmCapGuard()
+    capGuardRef.current = window.setTimeout(() => {
+      capGuardRef.current = null
+      setCapErr(t('capTimeout'))
+      setCapBusy(null)
+    }, CAPTURE_GUARD_MS)
+  }
+  useEffect(() => disarmCapGuard, [])
+  const startDevCapture = (raw: string): void => {
+    setCapBusy('dev')
+    setCapErr('')
+    armCapGuard()
+    void (async () => {
+      const vp = await resolveDevViewport({
+        designDataUrl: slots.design?.dataUrl ?? null,
+        figmaUrl: figmaUrl.trim() || null,
+        cachedFrame: frameSizeRef.current
+      })
+      setDevVp(vp)
+      setDevCapUrl(resolveDevUrl(raw) ?? raw)
+      setDevCapNonce((n) => n + 1)
+    })()
+  }
+
+  /** 重新采集：总是弹链接输入框（预填上次链接），可改 URL 后重采 */
+  const redoDevCapture = (): void => {
+    if (capBusy) return
+    if (!slots.design) {
+      showToast(t('capNeedDesignFirst'))
+      return
+    }
+    setLinkModal('dev')
+  }
+
+  /** 开发页采集成功：落盘并回填开发截图槽位（采集器随后随槽位有图而收起） */
+  const handleShotCaptured = (result: DevCaptureResult): void => {
+    void (async () => {
+      try {
+        const rel = await window.electronAPI.saveDataUrl(result.dataUrl)
+        // 槽位记录采集逻辑宽（CSS px），保存时随组落库供测量换算回逻辑尺寸
+        slots.setScreenshot({ relativePath: rel, dataUrl: result.dataUrl, viewportWidth: result.viewport.width })
+        slots.setErr('')
+        setCapErr('')
+      } catch (e) {
+        setCapErr(e instanceof Error ? e.message : String(e))
+      } finally {
+        disarmCapGuard()
+        setCapBusy(null)
+      }
+    })()
+  }
+
+  /** 开发页采集失败：展示错误并保留采集器（可重试） */
+  const handleShotFailed = (message: string): void => {
+    disarmCapGuard()
+    setCapErr(message)
+    setCapBusy(null)
+  }
+
+  /** 开发页重试：强制重挂载采集器重新采集（保持采集互斥占用，完成/失败后释放） */
+  const retryShot = (): void => {
+    setCapErr('')
+    setCapBusy('dev')
+    armCapGuard()
+    setDevCapNonce((n) => n + 1)
   }
 
   // 初始读取当前组双图（模块级缓存命中则跳过 IPC，首帧即显）
@@ -3165,12 +3848,7 @@ function GroupEditImagesModal({ group, onCancel }: { group: CompareGroup; onCanc
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [group.id])
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onCancel()
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [onCancel])
-
+  /** 保存：双图必填；来源链接有则随保存更新（供画布重新采集与自动走查），无则保持原值 */
   const save = async () => {
     if (!slots.design || !slots.screenshot) {
       slots.setErr(t('groupNeedImages'))
@@ -3178,9 +3856,15 @@ function GroupEditImagesModal({ group, onCancel }: { group: CompareGroup; onCanc
     }
     setSaving(true)
     try {
+      const fig = figmaUrl.trim()
+      const dev = devUrl.trim()
       await db.compareGroups.update(group.id, {
         designImagePath: slots.design.relativePath,
-        screenshotPath: slots.screenshot.relativePath
+        screenshotPath: slots.screenshot.relativePath,
+        // 采集截图写入/更新逻辑宽；本地上传（viewportWidth 缺省）时清空，测量回退按图物理像素
+        shotViewportWidth: slots.screenshot.viewportWidth,
+        ...(fig ? { figmaUrl: fig } : {}),
+        ...(dev ? { devUrl: resolveDevUrl(dev) ?? dev } : {})
       })
       showToast(t('groupSavedToast'), { tone: 'success' })
       onCancel()
@@ -3191,152 +3875,86 @@ function GroupEditImagesModal({ group, onCancel }: { group: CompareGroup; onCanc
   }
 
   return (
-    <div className="modal-mask" onClick={() => !saving && onCancel()}>
+    <div className="modal-mask" onClick={() => !linkModal && !saving && !capBusy && onCancel()}>
       <div className="modal group-slots-modal" onClick={(e) => e.stopPropagation()}>
         <h3>{t('editImagesTitle', { name: group.name })}</h3>
-        <p className="settings-desc">{t('groupCreateDesc')}</p>
+        <p className="settings-desc">{t('groupCreateUnifiedDesc')}</p>
         <div className="field-row" style={{ display: 'flex', alignItems: 'stretch', gap: 12, marginBottom: 12 }}>
-          <GroupImageCell slots={slots} target="design" label={t('groupDesignLabel')} />
-          <GroupImageCell slots={slots} target="screenshot" label={t('groupShotLabel')} />
-        </div>
-        {/* Heron 标注包导入：设计稿槽位支持 zip（底图 + 图层树），供走查引擎结构化比对/元素清单复用 */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={() => heronInputRef.current?.click()}
-            disabled={heronBusy || saving}
-          >
-            {heronBusy ? tr('loading', 'common') : t('heronImportBtn', { ns: 'autoWalkPanel' })}
-          </button>
-          <input
-            ref={heronInputRef}
-            type="file"
-            accept=".zip,application/zip"
-            style={{ display: 'none' }}
-            onChange={(e) => {
-              const file = e.target.files?.[0]
-              e.target.value = ''
-              if (file) void handleHeronZip(file)
+          <GroupImageCell
+            slots={slots}
+            target="design"
+            label={t('groupDesignLabel')}
+            capture={{
+              label: capBusy === 'figma' ? t('gcCapturing') : t('gcCapFigma'),
+              busy: capBusy === 'figma',
+              title: figmaUrl.trim() || undefined,
+              onClick: () => {
+                // 双采集互斥：任一采集进行中不再弹链接输入
+                if (!capBusy) setLinkModal('figma')
+              }
             }}
           />
+          <GroupImageCell
+            slots={slots}
+            target="screenshot"
+            label={t('groupShotLabel')}
+            capture={{
+              label: capBusy === 'dev' ? t('gcCapturing') : slots.screenshot ? t('gcCapRedo') : t('gcCapDev'),
+              busy: capBusy === 'dev',
+              // 开发页采集依赖设计稿基准（视口对齐/长图高度）：未采集设计稿时锁定并提示
+              locked: !slots.design,
+              title: devUrl.trim() || undefined,
+              onClick: redoDevCapture
+            }}
+            live={
+              /* 开发 URL 采集进行中/失败待重试：实时画面嵌入开发截图框内（完成回填后收起，重采时重新展开） */
+              devCapUrl && (capBusy === 'dev' || !!capErr) ? (
+                <DevShotCapturer
+                  key={devCapNonce}
+                  ref={capturerRef}
+                  devUrl={devCapUrl}
+                  viewportWidth={devVp.width}
+                  designHeight={devVp.height}
+                  onCaptured={handleShotCaptured}
+                  onFail={handleShotFailed}
+                />
+              ) : undefined
+            }
+          />
         </div>
-        {slots.err && <p className="gc-error">{slots.err}</p>}
-        <div className="modal-actions">
-          <span className="modal-spacer" />
-          <button type="button" className="btn-secondary" onClick={onCancel} disabled={saving}>
-            {tr('cancel', 'common')}
-          </button>
-          <button type="button" className="btn-primary" onClick={() => void save()} disabled={saving}>
-            {tr('save', 'common')}
-          </button>
-        </div>
-        {/* Heron 多画板选择弹层 */}
-        {heronPending && (
-          <div className="modal-mask" onClick={() => setHeronPending(null)} style={{ zIndex: 60 }}>
-            <div className="modal" onClick={(e) => e.stopPropagation()}>
-              <h3>{t('heronPickFrame', { ns: 'autoWalkPanel' })}</h3>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 320, overflowY: 'auto' }}>
-                {heronPending.frames.map((f) => (
-                  <button
-                    key={f.id}
-                    type="button"
-                    className="btn-secondary"
-                    onClick={() => void applyHeronFrame(heronPending, f)}
-                  >
-                    {f.pageName ? `${f.pageName} / ${f.name}` : f.name}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
+        {(capErr || slots.err) && (
+          <p className="gc-error">
+            {capErr || slots.err}
+            {capErr && devCapUrl && capBusy === null && (
+              <button type="button" className="btn-bare gc-dev-retry" onClick={retryShot}>
+                {t('capRetry')}
+              </button>
+            )}
+          </p>
         )}
-      </div>
-    </div>
-  )
-}
-
-/** ===== 编辑链接弹窗：组标签右键菜单「编辑链接」触发（组带 Figma/开发链接即可用，不限 auto 组）；预填组内链接，保存更新组记录 ===== */
-function GroupEditLinksModal({ group, onCancel }: { group: CompareGroup; onCancel: () => void }) {
-  const { t } = useTranslation('compareWorkbench')
-  const [figmaUrl, setFigmaUrl] = useState(group.figmaUrl ?? '')
-  const [devUrl, setDevUrl] = useState(group.devUrl ?? '')
-  const [err, setErr] = useState('')
-  const [saving, setSaving] = useState(false)
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onCancel()
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [onCancel])
-
-  const save = async () => {
-    const fig = figmaUrl.trim()
-    const dev = devUrl.trim()
-    if (!fig) {
-      setErr(t('autoNeedFigma'))
-      return
-    }
-    if (!dev) {
-      setErr(t('autoNeedDev'))
-      return
-    }
-    setSaving(true)
-    try {
-      await db.compareGroups.update(group.id, { figmaUrl: fig, devUrl: dev })
-      showToast(t('groupSavedToast'), { tone: 'success' })
-      onCancel()
-    } catch (e) {
-      setErr(String(e))
-      setSaving(false)
-    }
-  }
-
-  return (
-    <div className="modal-mask" onClick={() => !saving && onCancel()}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
-        <h3>{t('editLinksTitle', { name: group.name })}</h3>
-        <p className="settings-desc">{t('autoCreateDesc')}</p>
-        <div className="field-row" style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
-          <label className="field-label" style={{ minWidth: 70 }}>
-            {t('autoFigmaLabel')}
-          </label>
-          <input
-            className="input"
-            value={figmaUrl}
-            autoFocus
-            onChange={(e) => {
-              setFigmaUrl(e.target.value)
-              setErr('')
-            }}
-            placeholder={t('autoFigmaPlaceholder')}
-          />
-        </div>
-        <div className="field-row" style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
-          <label className="field-label" style={{ minWidth: 70 }}>
-            {t('autoDevLabel')}
-          </label>
-          <input
-            className="input"
-            value={devUrl}
-            onChange={(e) => {
-              setDevUrl(e.target.value)
-              setErr('')
-            }}
-            placeholder={t('autoDevPlaceholder')}
-          />
-        </div>
-        {err && <p className="gc-error">{err}</p>}
         <div className="modal-actions">
           <span className="modal-spacer" />
           <button type="button" className="btn-secondary" onClick={onCancel} disabled={saving}>
             {tr('cancel', 'common')}
           </button>
-          <button type="button" className="btn-primary" onClick={() => void save()} disabled={saving}>
+          <button type="button" className="btn-primary" onClick={() => void save()} disabled={saving || !!capBusy}>
             {tr('save', 'common')}
           </button>
         </div>
       </div>
+      {linkModal && (
+        <LinkInputModal
+          title={linkModal === 'figma' ? t('linkFigmaTitle') : t('linkDevTitle')}
+          desc={linkModal === 'figma' ? t('linkFigmaDesc') : t('linkDevDesc')}
+          placeholder={linkModal === 'figma' ? t('linkFigmaPlaceholder') : t('linkDevPlaceholder')}
+          scheme={linkModal === 'figma' ? 'https' : 'http'}
+          initialValue={linkModal === 'figma' ? figmaUrl : devUrl}
+          confirmText={t('linkConfirm')}
+          cancelText={tr('cancel', 'common')}
+          onConfirm={linkModal === 'figma' ? confirmFigmaLink : confirmDevLink}
+          onCancel={() => setLinkModal(null)}
+        />
+      )}
     </div>
   )
 }
@@ -3353,7 +3971,9 @@ function GroupRenameModal({
 }) {
   const { t } = useTranslation('compareWorkbench')
   const [name, setName] = useState(group.name)
+  /** 组名校验错误：红边框高亮输入框 + 内联提示（随输入即时消除）；shaking 控制一次性抖动 */
   const [err, setErr] = useState('')
+  const [shaking, setShaking] = useState(false)
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onCancel()
@@ -3365,10 +3985,12 @@ function GroupRenameModal({
     const trimmed = name.trim()
     if (!trimmed) {
       setErr(t('groupRenameNameRequired'))
+      setShaking(true)
       return
     }
     if (existingNames.includes(trimmed)) {
       setErr(t('groupRenameDuplicate'))
+      setShaking(true)
       return
     }
     await db.compareGroups.update(group.id, { name: trimmed })
@@ -3379,23 +4001,48 @@ function GroupRenameModal({
     <div className="modal-mask" onMouseDown={(e) => e.target === e.currentTarget && onCancel()}>
       <div className="modal">
         <h3>{t('groupRenameTitle')}</h3>
-        <div className="field-row" style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
-          <label className="field-label" style={{ minWidth: 70 }}>
+        <div className="field-row" style={{ display: 'flex', alignItems: 'flex-start', gap: 12, marginBottom: 12 }}>
+          <label className="field-label" style={{ minWidth: 70, marginTop: 8 }}>
             {t('groupNameLabel')}
           </label>
-          <input
-            className="input"
-            value={name}
-            autoFocus
-            maxLength={60}
-            onChange={(e) => {
-              setName(e.target.value)
-              setErr('')
-            }}
-            placeholder={t('groupNamePlaceholder')}
-          />
+          <div className="gc-name-field">
+            <input
+              className={`input${err ? ' is-invalid' : ''}${shaking ? ' is-shaking' : ''}`}
+              value={name}
+              autoFocus
+              maxLength={60}
+              onChange={(e) => {
+                const v = e.target.value
+                setName(v)
+                // 实时查重名：与已有组重复立即红框提示（抖动仅提交时触发）
+                const trimmed = v.trim()
+                setErr(trimmed && existingNames.includes(trimmed) ? t('groupRenameDuplicate') : '')
+              }}
+              onAnimationEnd={() => setShaking(false)}
+              placeholder={t('groupNamePlaceholder')}
+            />
+            {err && (
+              <p className="gc-name-err" role="alert">
+                <svg
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden
+                >
+                  <circle cx="12" cy="12" r="10" />
+                  <line x1="12" y1="8" x2="12" y2="12" />
+                  <line x1="12" y1="16" x2="12.01" y2="16" />
+                </svg>
+                {err}
+              </p>
+            )}
+          </div>
         </div>
-        {err && <p className="gc-error">{err}</p>}
         <div className="modal-actions">
           <span className="modal-spacer" />
           <button type="button" className="btn-secondary" onClick={onCancel}>

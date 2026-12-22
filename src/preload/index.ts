@@ -102,6 +102,9 @@ const api = {
   // 导出历史：删除记录时把本地 HTML 报告文件移入废纸篓
   deleteReportFile: (filePath: string): Promise<{ ok: boolean; message: string }> =>
     ipcRenderer.invoke('file:deleteReport', filePath),
+  // 「彻底删除」/ 回收站彻底删除：直接物理删除本地 HTML 报告文件（不进废纸篓）
+  purgeReportFile: (filePath: string): Promise<{ ok: boolean; message: string }> =>
+    ipcRenderer.invoke('file:purgeReport', filePath),
   // 清除内置浏览器（persist:walkthrough 分区）的浏览数据：Cookies / 本地存储 / 缓存等
   clearBrowserData: (): Promise<{ ok: boolean; message: string }> =>
     ipcRenderer.invoke('browser:clearData'),

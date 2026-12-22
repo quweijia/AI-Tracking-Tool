@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { useTranslation } from 'react-i18next'
-import { db, softDeleteFolders, Folder } from '../db'
+import { db, softDeleteFolders, permanentlyDeleteWalkFolders, setFolderPlatformCascade, Folder, Platform, PLATFORM_LABELS } from '../db'
 import { FOLDER_COLORS, FOLDER_ICONS, FolderIconGlyph } from './FolderIcon'
 import { confirmDialog } from './ConfirmDialog'
 import { showToast } from './Toast'
@@ -11,6 +11,10 @@ interface Props {
   projectId: string
   /** 新建时的父文件夹（缺省挂项目根级） */
   parentId?: string
+  /** 新建时的所属端（项目端分类：跟随所在端视图/入口传入，缺省取端选项第一项） */
+  platform?: Platform
+  /** 可选端列表（项目声明端；缺省全量端，编辑时并上文件夹当前端兜底） */
+  platforms?: Platform[]
   /** 传 folder 为编辑模式，否则为新建 */
   folder?: Folder
   onDone: () => void
@@ -21,12 +25,24 @@ interface Props {
  * 新建 / 编辑文件夹弹窗：名称 + 自定义 icon + 主题色；
  * 编辑模式额外提供删除文件夹（级联删除子内容），入口收进弹窗。
  */
-export default function FolderModal({ projectId, parentId, folder, onDone, onCancel }: Props) {
+export default function FolderModal({ projectId, parentId, folder, platform, platforms, onDone, onCancel }: Props) {
   const navigate = useNavigate()
   const { t } = useTranslation('folderModal')
   const [name, setName] = useState(folder?.name ?? '')
   const [icon, setIcon] = useState(folder?.icon ?? 'folder')
   const [color, setColor] = useState(folder?.color ?? FOLDER_COLORS[0])
+
+  // ===== 所属端（项目端分类）：新建跟随所在端视图/入口传入；编辑可切换端（级联迁移子文件夹） =====
+  const platOptions = useMemo(() => {
+    const list = platforms && platforms.length ? [...platforms] : (Object.keys(PLATFORM_LABELS) as Platform[])
+    const push = (p?: Platform) => {
+      if (p && !list.includes(p)) list.push(p)
+    }
+    push(folder?.platform)
+    push(platform)
+    return list
+  }, [platforms, folder?.platform, platform])
+  const [plat, setPlat] = useState<Platform>(folder?.platform ?? platform ?? platOptions[0])
 
   /** 同层级命名查重：同一项目、同一父级下的其他文件夹同名时提示并支持跳转 */
   const duplicate = useLiveQuery(() => {
@@ -58,17 +74,26 @@ export default function FolderModal({ projectId, parentId, folder, onDone, onCan
 
   const handleDelete = async () => {
     if (!folder) return
-    const ok = await confirmDialog({ message: t('deleteConfirm', { name: folder.name }), tone: 'danger' })
-    if (!ok) return
-    await softDeleteFolders([folder.id])
+    const choice = await confirmDialog({
+      message: t('deleteConfirm', { name: folder.name }),
+      tone: 'danger',
+      permanent: true
+    })
+    if (choice === 'cancel') return
+    if (choice === 'permanent') await permanentlyDeleteWalkFolders([folder.id], true)
+    else await softDeleteFolders([folder.id])
     onDone()
-    showToast(t('common:movedToTrash'), { tone: 'info' })
+    showToast(choice === 'permanent' ? t('common:deletedForever') : t('common:movedToTrash'), { tone: 'info' })
   }
 
   const handleSave = async () => {
     if (!canSave) return
     if (folder) {
       await db.folders.update(folder.id, { name: name.trim(), icon, color })
+      // 端变更：连同子文件夹树级联迁移到新端
+      if (plat !== folder.platform && platOptions.includes(plat)) {
+        await setFolderPlatformCascade(folder.id, plat)
+      }
     } else {
       await db.folders.add({
         id: crypto.randomUUID(),
@@ -77,6 +102,7 @@ export default function FolderModal({ projectId, parentId, folder, onDone, onCan
         name: name.trim(),
         icon,
         color,
+        platform: plat,
         createdAt: Date.now()
       })
     }
@@ -111,6 +137,27 @@ export default function FolderModal({ projectId, parentId, folder, onDone, onCan
               {t('openFolder')}
             </button>
           </div>
+        )}
+
+        {/* 端选择：新建时端已由所在视图指定（端筛选/文件夹内继承当前端）则不再展示；
+            仅「全部」视图新建与编辑模式（可跨端迁移）开放选择 */}
+        {(folder || !platform) && (
+          <>
+            <label className="field-label">{t('platformLabel')}</label>
+            <div className="segmented">
+              {platOptions.map((k) => (
+                <button
+                  key={k}
+                  type="button"
+                  className={`segment-item${plat === k ? ' active' : ''}`}
+                  onClick={() => setPlat(k)}
+                >
+                  {t(`platformBadge:platform_${k}`)}
+                </button>
+              ))}
+            </div>
+            {folder && <div className="plat-move-hint">{t('platformMoveHint')}</div>}
+          </>
         )}
 
         <label className="field-label">{t('iconLabel')}</label>

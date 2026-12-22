@@ -423,7 +423,7 @@ export default function RecentAccess() {
   const handleClear = async () => {
     if (!visits.length) return
     const ok = await confirmDialog({ message: t('clearConfirm', { count: visits.length }), tone: 'danger' })
-    if (!ok) return
+    if (ok !== 'ok') return
     await (productMode ? productDb.visits.clear() : db.visits.clear())
   }
 
@@ -432,7 +432,7 @@ export default function RecentAccess() {
     const count = visits.filter((v) => v.pageId === pageId).length
     if (!count) return
     const ok = await confirmDialog({ message: t('deleteVisitConfirm', { name: pageName, count }), tone: 'danger' })
-    if (!ok) return
+    if (ok !== 'ok') return
     await (productMode
       ? productDb.visits.where('pageId').equals(pageId).delete()
       : db.visits.where('pageId').equals(pageId).delete())
@@ -443,7 +443,6 @@ export default function RecentAccess() {
       {/* ===== 欢迎横幅：欢迎词 + 工具介绍 + AI 插图 + 快速开始 ===== */}
       <div className="rv2-hero">
         <div className="rv2-hero-main">
-          <p className="rv2-hello">{t('hello')}</p>
           <h1 className="rv2-title">{t(productMode ? 'pageTitleProduct' : 'pageTitle')}</h1>
           <p className="rv2-desc">
             {t(productMode ? 'pageDescProduct' : 'pageDesc')}

@@ -8,11 +8,8 @@ export default {
   platform_pc: 'PC',
   platform_dashboard: 'Dashboard',
   platform_electron: 'Electron Desktop',
-  figmaLabel: 'Design Figma link (optional)',
-  figmaPlaceholder: 'e.g. https://www.figma.com/design/xxxx/file-name?node-id=1-2',
-  devUrlLabel: 'Dev environment page URL (optional, for auto walkthrough)',
-  devUrlPlaceholder: 'e.g. http://localhost:5173/login',
   cancel: 'Cancel',
   save: 'Save',
+  saving: 'Saving…',
   deletePage: 'Delete page'
 }

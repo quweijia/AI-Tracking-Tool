@@ -8,6 +8,9 @@ export default {
   openFolder: 'Open folder',
   iconLabel: 'Folder icon',
   colorLabel: 'Icon color',
+  // Platform (project platform sections)
+  platformLabel: 'Platform',
+  platformMoveHint: 'Switching platform moves all subfolders along with it',
   deleteFolder: 'Delete folder',
   deleteConfirm: 'Delete folder "{{name}}"?\nAll its subfolders, pages, annotations and image files will be deleted as well. This cannot be undone.',
   cancel: 'Cancel',

@@ -19,7 +19,8 @@ export default {
   toolMeasure: 'Measure',
   toolMeasureHint: 'Measure distance: click the first point, drag to the second and release. The size value can be edited in the details',
   toolPicker: 'Picker',
-  toolPickerHint: 'Color picker: click a spot to sample the design and dev screenshot colors at the same coordinates, annotated with the values on both images',
+  toolPickerHint: 'Color picker: click a spot to sample the color on the clicked side only; turn on "Sync pick" to sample both images at the same coordinates in one click',
+  toolPickerHintSync: 'Color picker: click a spot to sample the design and dev screenshot colors at the same coordinates, annotated with the values on both images',
   /** Hero bar and actions */
   backToProject: 'Back to project',
   editPageInfo: 'Edit page info',
@@ -55,8 +56,6 @@ export default {
   aiInterruptedSwitch: 'Group AI recognition terminated',
   /** New comparison group modal */
   groupCreateTitle: 'New Comparison Group',
-  groupCreateDesc:
-    'One group = 1 design screenshot (UI) + 1 dev screenshot (page snapshot). Annotations and AI results are isolated between groups.',
   groupCreateUnifiedDesc:
     'Each group = 1 design image + 1 dev screenshot: upload images, or click "Capture" and paste a link to capture instantly. Annotations and results are isolated between groups.',
   groupNameLabel: 'Group name',
@@ -68,6 +67,7 @@ export default {
   /** Group create/edit modals: capture buttons on image cells and the link input modal */
   gcCapFigma: 'Capture from Figma',
   gcCapDev: 'Capture from dev URL',
+  gcCapRedo: 'Recapture',
   gcCapturing: 'Capturing…',
   /** Dev capture prerequisite: a design shot is required first (viewport alignment / long-shot baseline) */
   capNeedDesignFirst: 'Capture or upload the design first, then capture the dev page',
@@ -88,26 +88,19 @@ export default {
   ctxMenuRename: 'Rename',
   ctxMenuEditImages: 'Change images',
   ctxMenuDelete: 'Delete group',
-  /** auto group context menu "Edit links" + auto-domain add/edit group modals (links, no images) */
-  ctxMenuEditLinks: 'Edit links',
-  autoCreateDesc: 'Enter a Figma frame link and a dev page URL to create an auto-walk group; links and results are isolated between groups.',
-  autoFigmaLabel: 'Figma link',
-  autoFigmaPlaceholder: 'Paste a Figma frame link (https://www.figma.com/...)',
-  autoDevLabel: 'Dev URL',
-  autoDevPlaceholder: 'Paste the dev environment page URL (http://...)',
-  autoNeedFigma: 'Please enter the Figma frame link',
-  autoNeedDev: 'Please enter the dev page URL',
-  editLinksTitle: 'Edit links of "{{name}}"',
   /** Edit group images modal (title with group name) */
   editImagesTitle: 'Change images of "{{name}}"',
   groupSavedToast: 'Group images updated',
   groupNeedName: 'Please enter a group name',
+  groupCreateDuplicate: 'Group name already exists',
   groupNeedImages: 'Please choose design and dev screenshots',
   groupCreating: 'Creating...',
   groupCreateBtn: 'Create Group',
   groupCreatedToast: 'Group "{{name}}" created',
   /** Capture failure messages and retry */
   capRetry: 'Retry',
+  capTimeout: 'Capture timed out, please retry',
+  capCancel: 'Cancel capture',
   capNeedPat: 'No Figma PAT configured. Set it in "Settings → MCP" and retry.',
   capDesignFail: 'Design capture failed',
   devUrlInvalid: 'Invalid dev page URL. Please check and try again.',
@@ -129,15 +122,14 @@ export default {
   /** Focus mode and workbench tools */
   focusingOn: 'Focusing on: {{desc}}',
   exitFocus: 'Exit focus',
-  syncScroll: 'Sync scroll',
   pickerSync: 'Sync pick',
   pickerSyncHint: 'When on, one click samples both design and dev screenshot at the same coordinates; off picks only the clicked side',
   divider: 'Divider',
   showDividerLabel: 'Show divider',
-  zoom: 'Zoom',
   // Zoom stepper (− / percentage / ＋, step 10%)
   zoomIn: 'Zoom in',
   zoomOut: 'Zoom out',
+  zoomDragHint: 'Drag left or right to zoom quickly',
   // In-page fullscreen annotate button (icon button right-aligned in the toolbar row, layout-only, not OS fullscreen)
   fsAnnotate: 'Fullscreen annotate (in-page)',
   fsAnnotateExit: 'Exit fullscreen annotate',
@@ -160,20 +152,32 @@ export default {
   undo: 'Undo',
   redo: 'Redo',
   toolbarHintSuffix: '. Drag an existing annotation to move it; release to open its details',
-  /** Skill picker modal */
-  skillPickTitle: 'Select walkthrough skills',
+  /** Skill picker modal (AI recognition entry) */
+  skillPickTitle: 'AI Recognition',
   skillPickDesc: 'Select one or more SkillHub skills and AI recognition will check against the skill guidelines (general rules apply if none selected).',
   skillPickEmpty: 'No skills yet. Add some in "Settings → SkillHub"',
+  /** Group scope selector shown at top of the modal when the page has multiple compare groups */
+  aiPickGroupsTitle: 'Choose pages for AI recognition',
+  aiPickGroupsTargetedHint: 'Targeted mode is on: only the pinned regions of the current group will be analyzed; group selection above is ignored',
+  startGroups: 'Start ({{n}} group(s))',
+  aiGroupsDone: 'Recognition finished for {{n}} group(s)',
+  aiGroupsDoneSkip: ', {{n}} group(s) skipped (missing images)',
+  aiGroupsReadFail: 'Failed to load group images',
   /** Design re-upload modal (local file / Figma read) */
   reupDesignTitle: 'Re-upload design',
   reupDesignLocal: 'Upload local file',
   reupDesignLocalHint: 'Pick an image from your computer to replace the current design',
   reupDesignFigma: 'Read from Figma',
-  reupDesignFigmaHint: 'Fetch the frame screenshot directly via the Figma link bound to this page',
+  reupDesignFigmaHint: 'Enter a Figma frame link for this group to fetch and replace the design',
   reupDesignNoFigmaUrl: 'No Figma link bound to this page. Add one in page settings first',
   reupDesignNoPat: 'Figma PAT not configured. Set it in "Settings → MCP services"',
   reupDesignFigmaBusy: 'Reading from Figma…',
   reupDesignFigmaFail: 'Failed to read the Figma design',
+  reupShotTitle: 'Re-upload dev screenshot',
+  reupShotLocal: 'Upload local file',
+  reupShotLocalHint: 'Pick an image from your computer to replace the current dev screenshot',
+  reupShotUrl: 'Capture from dev URL',
+  reupShotUrlHint: 'Enter the page URL and capture the full page at design size',
   cancel: 'Cancel',
   startWalkthrough: 'Start walkthrough',
   walkWithoutSkill: 'Walk through without Skill',

@@ -73,14 +73,22 @@ export type PickOutcome =
   | { status: 'picked'; element: PickedElement }
   | { status: 'cancelled' }
   | { status: 'navigated' }
+  /** 点击时刻 guest 布局宽与采集基准宽失配（宿主传入 expectedWidth 时启用）：
+   *  docRect 与截图坐标系错位，载荷不可信，宿主应拒存并提示重试 */
+  | { status: 'mismatch'; innerWidth: number; expected: number }
 
 /** 拾取状态全局键（guest 页面顶层文档内） */
 export const PICKER_GLOBAL = '__tjWalkPicker'
 
 /** 注入拾取脚本：返回 'ok'（已注入）/ 'busy'（页内已有活跃拾取，幂等守卫）。
+ *  expectedWidth：采集基准宽（可选）。传入后每次点击同步校验 guest innerWidth——
+ *  zoom 与元素尺寸的更新链路存在亚秒级错配窗口（React 提交元素尺寸先于 setZoomFactor
+ *  生效），入口校准通过后仍可能在此窗口内拾取到错误坐标系；在产生 docRect 的同一布局、
+ *  同一 tick 内校验是唯一无竞差的时机，失配直接返回 mismatch 不产出载荷。
  *  脚本只在顶层文档执行一次，内部递归管理全部可达的同源子文档 */
-export function getPickerInjectScript(): string {
+export function getPickerInjectScript(expectedWidth = 0): string {
   return `(() => {
+    const EXPECTED = ${Number(expectedWidth) || 0}
     const existing = window.__tjWalkPicker
     if (existing && existing.active) return 'busy'
     if (existing && existing.teardownAll) { try { existing.teardownAll() } catch (e) { /* 旧残留清理失败不阻断 */ } }
@@ -284,8 +292,51 @@ export function getPickerInjectScript(): string {
       const onClick = (e) => {
         e.preventDefault()
         e.stopPropagation()
-        root.result = target ? build(target) : { status: 'cancelled' }
-        teardownAll()
+        // 点击时刻命中的节点先定格：等待期间 mousemove 会改写 target，不能让它漂移
+        const clicked = target
+        // 以「已收敛布局」产出载荷：拾取与采集共用同一基准视口，布局收敛后重测同节点
+        // 即得采集坐标系下的文档坐标；等待期间节点被页面重渲染移除时按点击坐标重新解析
+        const curTarget = () => {
+          if (clicked && clicked.isConnected) return clicked
+          const deep = deepHit(e.clientX, e.clientY)
+          if (!deep || !usable(deep)) return null
+          return deep.__tjFrame || deep
+        }
+        const finish = (t) => {
+          root.result = t ? build(t) : { status: 'cancelled' }
+          teardownAll()
+        }
+        // 布局宽校验只对顶层文档做（基准宽是采集视口宽，子 iframe 的 innerWidth 是自身
+        // 宽度，天然 ≠ 基准；frame 坐标偏移由 build 沿 framePath 累加，顶层布局稳定即可信）
+        if (EXPECTED > 0 && !parentState) {
+          const iw = win.innerWidth
+          if (iw > 0 && Math.abs(iw - EXPECTED) <= 2) {
+            finish(curTarget())
+            return
+          }
+          // 瞬时失配窗口：画布缩放/进入拾取时 React 先提交 webview 元素尺寸、
+          // setZoomFactor 随后才生效，guest 重排收敛需几十毫秒（窗口期内 innerWidth
+          // 实测可达基准 2 倍或半倍，如 1921≠3848）。直接拒存会让用户在缩放后第一
+          // 下点击必然失败；改为等待布局收敛（≤600ms）后重测同一节点，等价于在稳定
+          // 布局下直接拾取；限内不收敛才返回 mismatch 交由宿主提示重试
+          let tries = 0
+          const waitStable = () => {
+            if (!root.active) return
+            tries += 1
+            const w = win.innerWidth
+            if (w > 0 && Math.abs(w - EXPECTED) <= 2) {
+              finish(curTarget())
+            } else if (tries >= 6) {
+              root.result = { status: 'mismatch', innerWidth: w, expected: EXPECTED }
+              teardownAll()
+            } else {
+              setTimeout(waitStable, 100)
+            }
+          }
+          waitStable()
+          return
+        }
+        finish(curTarget())
       }
       const onKey = (e) => {
         if (e.key !== 'Escape') return

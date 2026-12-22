@@ -53,6 +53,8 @@ function ProductProjectModal({ project, onDone, onCancel }: {
   const [name, setName] = useState(project?.name ?? '')
   /** 已裁剪确认的 Logo（relativePath = 磁盘相对路径，dataUrl = 预览） */
   const [logo, setLogo] = useState<{ relativePath: string; dataUrl: string } | null>(null)
+  /** 新建也提前生成项目 id：Logo 占位底色按 id 稳定散列（与卡片 logoColorOf(id) 同源），预览即所得且不随名字输入变化 */
+  const [pid] = useState(() => project?.id ?? genId())
   /** 无 Logo 时文字占位底色（'' = 自动按项目散列取色） */
   const [logoColor, setLogoColor] = useState(project?.logoColor ?? '')
   /** 待裁剪的原图（选图后先进裁剪确认；含临时文件路径，结束时清理） */
@@ -147,7 +149,7 @@ function ProductProjectModal({ project, onDone, onCancel }: {
     } else {
       const now = Date.now()
       await productDb.projects.add({
-        id: genId(),
+        id: pid,
         name: name.trim(),
         ...(nextLogoPath ? { logoPath: nextLogoPath } : {}),
         ...(logoColor ? { logoColor } : {}),
@@ -162,7 +164,7 @@ function ProductProjectModal({ project, onDone, onCancel }: {
   const handleDelete = async () => {
     if (!project) return
     const ok = await confirmDialog({ message: t('deleteConfirm', { name: project.name }), tone: 'danger' })
-    if (!ok) return
+    if (ok !== 'ok') return
     await softDeleteProductProjects([project.id])
     onDone()
     showToast(t('common:movedToTrash'), { tone: 'info' })
@@ -183,7 +185,7 @@ function ProductProjectModal({ project, onDone, onCancel }: {
               className={`logo-avatar${avatarSrc ? ' has-logo' : ''}`}
               onClick={pickLogo}
               title={avatarSrc ? t('logoReplaceTitle') : t('logoPickTitle')}
-              style={avatarSrc ? undefined : { background: logoColor || logoColorOf(project?.id ?? name) }}
+              style={avatarSrc ? undefined : { background: logoColor || logoColorOf(pid) }}
             >
               {avatarSrc ? (
                 <img src={avatarSrc} alt="" draggable={false} />

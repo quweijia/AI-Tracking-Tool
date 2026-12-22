@@ -2,7 +2,7 @@ import { useLiveQuery } from 'dexie-react-hooks'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent } from 'react'
 import { useTranslation } from 'react-i18next'
-import { db, genId, bySort, Platform, PLATFORM_LABELS, Folder } from '../db'
+import { db, genId, bySort, Platform, PLATFORM_LABELS, platformList, Folder } from '../db'
 import DevBrowser, { type DevBrowserHandle } from '../components/DevBrowser'
 import LinkInputModal from '../components/LinkInputModal'
 import USelect from '../components/USelect'
@@ -12,6 +12,7 @@ import FolderModal from '../components/FolderModal'
 import { SpecPlatIcon } from '../components/Layout'
 import { FolderIconGlyph } from '../components/FolderIcon'
 import { showToast } from '../components/Toast'
+import { resolveDevViewport } from '../utils/groupCapture'
 
 interface PickedImage {
   relativePath: string
@@ -82,6 +83,25 @@ export default function NewWalkthrough() {
   const [projectId, setProjectId] = useState(routeProjectId ?? '')
   const effectiveProjectId = routeProjectId ?? projectId
 
+  // ===== 端继承（项目端分类改造）：端视图入口 ?p=<端> 时端锁定；否则端选项限定项目声明端 =====
+  const routePlatformParam = (searchParams.get('p') ?? '') as Platform
+  const platInherited = !!routePlatformParam && (Object.keys(PLATFORM_LABELS) as Platform[]).includes(routePlatformParam)
+  /** 当前所选项目的声明端（未声明端的旧项目回退全量端选项） */
+  const curProject = useMemo(() => projects?.find((p) => p.id === effectiveProjectId), [projects, effectiveProjectId])
+  const declaredPlats = useMemo(() => platformList(curProject?.platform), [curProject?.platform])
+  const platOptions = declaredPlats.length ? declaredPlats : (Object.keys(PLATFORM_LABELS) as Platform[])
+
+  // 端继承时端固定为入口端
+  useEffect(() => {
+    if (platInherited) setPlatform(routePlatformParam)
+  }, [platInherited, routePlatformParam])
+
+  // 选择项目/端选项变化时，当前端不在选项内则回退第一端（默认值跟随项目声明端）
+  useEffect(() => {
+    if (!platOptions.includes(platform)) setPlatform(platOptions[0])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveProjectId, declaredPlats.join(',')])
+
   const folders = useLiveQuery(
     async () =>
       effectiveProjectId
@@ -104,11 +124,15 @@ export default function NewWalkthrough() {
   /** 默认组名预览：首组跟随页面名（未填时按序号），其余按序号命名 */
   const defaultGroupName = (i: number) =>
     i === 0 ? pageName.trim() || t('groupNameN', { n: 1 }) : t('groupNameN', { n: i + 1 })
-  /** 提交组名编辑：非空才写入，避免误触清空自定义名 */
+  /** 提交组名编辑：非空才写入（避免误触清空自定义名）；与其他组草稿重名时提示并不写入 */
   const commitNameEdit = () => {
     if (!nameEdit) return
     const trimmed = nameEdit.draft.trim()
-    if (trimmed) updateGroup(nameEdit.gid, { name: trimmed })
+    if (trimmed) {
+      const dup = groups.some((g) => g.id !== nameEdit.gid && g.name.trim() === trimmed)
+      if (dup) showToast(t('groupNameDuplicate'))
+      else updateGroup(nameEdit.gid, { name: trimmed })
+    }
     setNameEdit(null)
   }
   /** 下拉内快捷新建：项目 / 文件夹弹窗开关（创建成功后自动选中最新一条） */
@@ -141,12 +165,16 @@ export default function NewWalkthrough() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [effectiveProjectId])
 
-  /** 文件夹树形选项：同层按 bySort 排序、按 parentId 递归组树，首项为「未分组」 */
+  /** 文件夹树形选项：同层按 bySort 排序、按 parentId 递归组树，首项为「未分组」；
+   *  端分组项目按当前端过滤（端选择位于文件夹上方，旧数据文件夹无端字段时兜底项目第一端） */
   const folderTree = useMemo<UTreeNode[]>(() => {
     const sorted = [...(folders ?? [])].sort(bySort)
+    const curPlat = platInherited ? routePlatformParam : platform
+    const first = declaredPlats[0]
+    const inPlat = (f: Folder) => !first || (f.platform ?? first) === curPlat
     const build = (parentId?: string): UTreeNode[] =>
       sorted
-        .filter((f) => (f.parentId ?? undefined) === parentId)
+        .filter((f) => (f.parentId ?? undefined) === parentId && inPlat(f))
         .map((f) => {
           const children = build(f.id)
           return {
@@ -162,26 +190,28 @@ export default function NewWalkthrough() {
           }
         })
     return [{ value: '', label: t('ungroupedOption') }, ...build(undefined)]
-  }, [folders, t])
+  }, [folders, t, declaredPlats, platInherited, routePlatformParam, platform])
 
   /** 按钮回显沿用层级全路径文案（如「设计规范 / AI 赋能」） */
   const selectedFolder = (folders ?? []).find((f) => f.id === folderId)
   const folderDisplay = selectedFolder ? folderLabel(selectedFolder, folders ?? []) : undefined
 
-  /** 点击「选择图片」按钮：系统文件选择器，选中后立即落盘并回填对应组 */
+  /** 点击「选择图片」按钮：系统文件选择器，选中后立即落盘并回填对应组（设计稿改为上传时清除画板尺寸基准） */
   const pickImage = async (gid: string, target: 'design' | 'screenshot') => {
     const result = await window.electronAPI.selectImage()
     if (!result) return
+    if (target === 'design') figmaFrameSizeRef.current.delete(gid)
     updateGroup(gid, target === 'design' ? { design: result } : { screenshot: result })
   }
 
   /** 拖拽悬停中的上传位（`${gid}#design` / `${gid}#screenshot`），用于高亮边框 */
   const [dragTarget, setDragTarget] = useState('')
 
-  /** 粘贴图片落到指定组的上传位：dataUrl 经 saveDataUrl 落盘 images/ 换取 relativePath（与选择图片同契约） */
+  /** 粘贴图片落到指定组的上传位：dataUrl 经 saveDataUrl 落盘 images/ 换取 relativePath（与选择图片同契约；设计稿改为上传时清除画板尺寸基准） */
   const applyPastedImage = async (gid: string, target: 'design' | 'screenshot', dataUrl: string) => {
     try {
       const relativePath = await window.electronAPI.saveDataUrl(dataUrl)
+      if (target === 'design') figmaFrameSizeRef.current.delete(gid)
       updateGroup(gid, target === 'design' ? { design: { relativePath, dataUrl } } : { screenshot: { relativePath, dataUrl } })
     } catch {
       setCaptureErr(t('pasteFailed'))
@@ -218,7 +248,7 @@ export default function NewWalkthrough() {
   /* ===== 自动采集（选择图片按钮右侧）===== */
   const devRef = useRef<DevBrowserHandle | null>(null)
   /** Figma 自动采集成功时记录画板尺寸，供开发 URL 采集对齐视口宽与整页基准高 */
-  const figmaFrameSizeRef = useRef<{ width: number; height: number } | null>(null)
+  const figmaFrameSizeRef = useRef(new Map<string, { width: number; height: number }>())
   /** 进行中的采集（组 + 目标）：同时仅允许一个采集任务，按钮按组回显「采集中…」 */
   const [capturing, setCapturing] = useState<{ gid: string; kind: 'figma' | 'dev' } | null>(null)
   const [captureErr, setCaptureErr] = useState('')
@@ -258,7 +288,8 @@ export default function NewWalkthrough() {
       if (!res.ok || !res.data) throw new Error(res.message || t('captureFailed'))
       const buf = await (await fetch(res.data.screenshotDataUrl)).arrayBuffer()
       const relPath = await window.electronAPI.saveImage(buf, 'png')
-      figmaFrameSizeRef.current = res.data.frameSize
+      const fs = res.data.frameSize
+      if (fs?.width) figmaFrameSizeRef.current.set(gid, fs)
       updateGroup(gid, { design: { relativePath: relPath, dataUrl: res.data.screenshotDataUrl } })
     } catch (e) {
       setCaptureErr(e instanceof Error ? e.message : t('captureFailed'))
@@ -267,8 +298,8 @@ export default function NewWalkthrough() {
     }
   }
 
-  /** 开发 URL 自动采集：隐藏挂载 DevBrowser 加载页面 → runCapture 整页截图（视口对齐 Figma 画板，
-      缺省 1440×900），按组落图（链接经弹窗确认后传入并写入草稿） */
+  /** 开发 URL 自动采集：隐藏挂载 DevBrowser 加载页面 → runCapture 整页截图（视口按设计稿图片
+      实际尺寸还原，缺省 1440×900），按组落图（链接经弹窗确认后传入并写入草稿） */
   const captureDevShot = async (gid: string, urlRaw: string) => {
     const g = groups.find((x) => x.id === gid)
     const raw = urlRaw.trim()
@@ -276,29 +307,21 @@ export default function NewWalkthrough() {
     setCaptureErr('')
     setCapturing({ gid, kind: 'dev' })
     try {
-      // 视口优先 Figma 画板尺寸：自动采集设计稿时已记录；否则按链接轻量读取；都没有时回退 1440×900
-      let frame = figmaFrameSizeRef.current
-      if (!frame) {
-        const figRaw = g.figmaUrl.trim()
-        if (figRaw) {
-          const cfg = await window.electronAPI.getConfig()
-          const pat = patFromConfig(cfg)
-          if (pat) {
-            const figmaUrl2 = /^https?:\/\//i.test(figRaw) ? figRaw : `https://${figRaw}`
-            const size = await window.electronAPI.figmaNodeSize({ pat, figmaUrl: figmaUrl2 })
-            if (size.ok && size.width) frame = { width: size.width, height: size.height ?? 0 }
-          }
-        }
-      }
+      // 视口按设计稿图片实际尺寸还原（@2x 稿除以画板逻辑宽换算）；读不到回退画板尺寸 → 1440
+      const vp = await resolveDevViewport({
+        designDataUrl: g.design?.dataUrl ?? null,
+        figmaUrl: g.figmaUrl.trim() || null,
+        cachedFrame: figmaFrameSizeRef.current.get(gid) ?? null
+      })
       // 视口高钳到窗口可视高（单片高度只影响切片大小，整页总高由设计基准高独立控制，
-      // 与自动走查面板 stageVp 同口径）；整页基准高仍传 frame.height
-      setDevViewport({ width: frame?.width || 1440, height: Math.min(900, stageWin.h) })
+      // 与自动走查面板 stageVp 同口径）；整页基准高仍传 vp.height
+      setDevViewport({ width: vp.width, height: Math.min(900, stageWin.h) })
       setDevCaptureUrl(/^https?:\/\//i.test(raw) ? raw : `http://${raw}`)
       // 首次采集需等 React 提交 + webview 创建；页面就绪由 runCapture 内部等待（20s 超时）
       for (let i = 0; i < 100 && !devRef.current; i++) await wait(100)
       const browser = devRef.current
       if (!browser) throw new Error(t('captureFailed'))
-      const cap = await browser.runCapture(true, frame?.height || undefined)
+      const cap = await browser.runCapture(true, vp.height || undefined)
       if (!cap.screenshotDataUrl) throw new Error(t('captureFailed'))
       const buf = await (await fetch(cap.screenshotDataUrl)).arrayBuffer()
       const relPath = await window.electronAPI.saveImage(buf, 'png')
@@ -421,6 +444,36 @@ export default function NewWalkthrough() {
           </>
         )}
 
+        <label className="field-label">{t('platformLabel')}</label>
+        {platInherited ? (
+          // 端视图进入：端跟随项目端分类入口锁定，不再手动选择
+          <div className="plat-inherit-hint">
+            <SpecPlatIcon platformKey={routePlatformParam} />
+            <span className="pih-name">{t(`platform_${routePlatformParam}`)}</span>
+            <span className="pih-desc">{t('platformInherited')}</span>
+          </div>
+        ) : (
+          <div className="segmented">
+            {platOptions.map((k) => (
+              <button
+                key={k}
+                type="button"
+                className={`segment-item${platform === k ? ' active' : ''}`}
+                onClick={() => {
+                  if (k === platform) return
+                  setPlatform(k)
+                  // 切端后文件夹树按当前端过滤，原文件夹不属于新端时清空选择
+                  const f = (folders ?? []).find((x) => x.id === folderId)
+                  if (f && declaredPlats.length && (f.platform ?? declaredPlats[0]) !== k) setFolderId('')
+                }}
+              >
+                <SpecPlatIcon platformKey={k} />
+                {t(`platform_${k}`)}
+              </button>
+            ))}
+          </div>
+        )}
+
         <label className="field-label">{t('folderLabel')}</label>
         <UTreeSelect
           value={folderId}
@@ -468,21 +521,6 @@ export default function NewWalkthrough() {
             </button>
           </div>
         )}
-
-        <label className="field-label">{t('platformLabel')}</label>
-        <div className="segmented">
-          {(Object.keys(PLATFORM_LABELS) as Platform[]).map((k) => (
-            <button
-              key={k}
-              type="button"
-              className={`segment-item${platform === k ? ' active' : ''}`}
-              onClick={() => setPlatform(k)}
-            >
-              <SpecPlatIcon platformKey={k} />
-              {t(`platform_${k}`)}
-            </button>
-          ))}
-        </div>
 
         <label className="field-label">{t('groupsLabel')}</label>
         {groups.map((g, i) => (
@@ -580,7 +618,10 @@ export default function NewWalkthrough() {
                         type="button"
                         className="preview-del"
                         title={t('removeImage')}
-                        onClick={() => updateGroup(g.id, { design: null })}
+                        onClick={() => {
+                          figmaFrameSizeRef.current.delete(g.id)
+                          updateGroup(g.id, { design: null })
+                        }}
                       >
                         ×
                       </button>
@@ -665,7 +706,14 @@ export default function NewWalkthrough() {
         <ProjectModal onDone={afterProjectCreated} onCancel={() => setCreatingProject(false)} />
       )}
       {creatingFolder && effectiveProjectId && (
-        <FolderModal projectId={effectiveProjectId} parentId={createParentId} onDone={afterFolderCreated} onCancel={() => setCreatingFolder(false)} />
+        <FolderModal
+          projectId={effectiveProjectId}
+          parentId={createParentId}
+          platform={platInherited ? routePlatformParam : platform}
+          platforms={declaredPlats.length ? declaredPlats : undefined}
+          onDone={afterFolderCreated}
+          onCancel={() => setCreatingFolder(false)}
+        />
       )}
 
       {/* 链接输入弹窗：Figma 自动采集 / 开发 URL 采集共用，确认后立即采集回填槽位 */}

@@ -75,6 +75,9 @@ export default {
   pageCount: 'Page Count: ',
   totalAnnotations: 'Total Annotations: ',
   exportHTML: 'Export HTML Report',
+  // Split dropdown button: main label follows the current export target (caret menu switches it)
+  exportHtmlBtnLocal: 'Export HTML Report Locally',
+  exportHtmlBtnServer: 'Export HTML Report to Server',
   exporting: 'Generating report...',
   creatingDoc: 'Creating...',
   reportContent: 'Report Content',

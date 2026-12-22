@@ -45,3 +45,39 @@ export function resolveDevUrl(raw: string): string | null {
   }
   return url
 }
+
+/** 图片 dataUrl 实际像素尺寸（解码失败返回 null） */
+export function readImageDimensions(dataUrl: string): Promise<{ width: number; height: number } | null> {
+  return new Promise((resolve) => {
+    const img = new Image()
+    img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight })
+    img.onerror = () => resolve(null)
+    img.src = dataUrl
+  })
+}
+
+/**
+ * 开发采集视口基准：优先按设计稿槽位图片的实际尺寸还原（宽=视口宽、高=整页基准高）。
+ * Figma 采集稿为 @2x：以画板逻辑宽换算倍率（像素宽/逻辑宽 ≈ 1 或 2）还原 1x 尺寸；
+ * 无画板基准时按 1x 直接采用（手动上传导出稿通常为 1x）。图片读取失败回退画板尺寸 → 缺省宽。
+ */
+export async function resolveDevViewport(opts: {
+  designDataUrl?: string | null
+  figmaUrl?: string | null
+  cachedFrame?: { width: number; height?: number } | null
+  fallbackWidth?: number
+}): Promise<{ width: number; height?: number }> {
+  const fallbackWidth = opts.fallbackWidth ?? 1440
+  const figRaw = opts.figmaUrl?.trim()
+  const figmaNorm = figRaw ? (/^https?:\/\//i.test(figRaw) ? figRaw : `https://${figRaw}`) : null
+  const frame =
+    opts.cachedFrame ?? (figmaNorm ? await fetchFrameSize(figmaNorm).catch(() => null) : null)
+  const img = opts.designDataUrl ? await readImageDimensions(opts.designDataUrl) : null
+  if (img?.width && img.height) {
+    const scale = frame?.width
+      ? Math.min(3, Math.max(1, Math.round(img.width / frame.width)))
+      : 1
+    return { width: Math.round(img.width / scale), height: Math.round(img.height / scale) }
+  }
+  return { width: frame?.width || fallbackWidth, height: frame?.height || undefined }
+}

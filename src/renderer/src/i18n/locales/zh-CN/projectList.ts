@@ -12,6 +12,8 @@ export default {
   searchPlaceholder: '搜索项目名称',
   gridView: '平铺视图',
   listView: '列表视图',
+  editProject: '编辑项目',
+  deleteProject: '删除项目',
   emptyNoProjects: '还没有项目，点击右上角「新建项目」开始',
   emptyNoMatch: '没有符合筛选条件的项目',
   platform_h5: '移动端',

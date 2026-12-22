@@ -1,4 +1,4 @@
-import { useEffect, useRef, useSyncExternalStore, type ReactElement } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactElement } from 'react'
 import { useTranslation } from 'react-i18next'
 
 /** 对话框语义档：danger 用于删除/清空等破坏性操作，确认键改用危险色 */
@@ -14,11 +14,18 @@ export interface ConfirmDialogOptions {
   /** 取消键文案；缺省「取消」 */
   cancelText?: string
   tone?: ConfirmTone
+  /** 显示「彻底删除」勾选（左下角，跳过回收站直接删除）；勾选后确认键 resolve 为 'permanent' */
+  permanent?: boolean
+  /** 「彻底删除」勾选文案；缺省取通用文案 common.permanentCheckbox */
+  permanentText?: string
 }
+
+/** 确认结果：ok=确认键；cancel=取消/遮罩/Esc；permanent=勾选「彻底删除」后的确认键 */
+export type ConfirmChoice = 'ok' | 'cancel' | 'permanent'
 
 interface ConfirmRequest extends ConfirmDialogOptions {
   id: number
-  resolve: (ok: boolean) => void
+  resolve: (choice: ConfirmChoice) => void
 }
 
 /** 模块级队列：同一时刻只展示队首，保证原生 confirm 的串行语义 */
@@ -41,16 +48,18 @@ function getSnapshot(): ConfirmRequest[] {
   return queue
 }
 
-function settle(id: number, ok: boolean): void {
+function settle(id: number, choice: ConfirmChoice): void {
   const target = queue.find((item) => item.id === id)
   if (!target) return
   queue = queue.filter((item) => item.id !== id)
-  target.resolve(ok)
+  target.resolve(choice)
   emit()
 }
 
-/** 命令式确认对话框：返回 Promise<boolean>，等价于原生 confirm 的 true/false */
-export function confirmDialog(options: ConfirmDialogOptions): Promise<boolean> {
+/** 命令式确认对话框：返回 Promise<ConfirmChoice>（'ok' | 'cancel' | 'permanent'）。
+ *  注意：'cancel' 是真值字符串！消费时必须用 `=== 'cancel'` 或 `!== 'ok'` 判断，
+ *  禁止 `if (!ok)`（会把取消当成确认放行） */
+export function confirmDialog(options: ConfirmDialogOptions): Promise<ConfirmChoice> {
   return new Promise((resolve) => {
     queue = [...queue, { ...options, id: ++seq, resolve }]
     emit()
@@ -64,6 +73,12 @@ export function ConfirmDialogHost(): ReactElement | null {
   const active = list[0]
   const dialogRef = useRef<HTMLDivElement>(null)
   const prevFocusRef = useRef<HTMLElement | null>(null)
+  // 「彻底删除」勾选态：每次弹出新弹窗时重置
+  const [permChecked, setPermChecked] = useState(false)
+
+  useEffect(() => {
+    setPermChecked(false)
+  }, [active?.id])
 
   useEffect(() => {
     if (!active) return
@@ -79,6 +94,7 @@ export function ConfirmDialogHost(): ReactElement | null {
   const tone = active.tone ?? 'default'
   const confirmText = active.confirmText ?? t('confirm')
   const cancelText = active.cancelText ?? t('cancel')
+  const permanentText = active.permanentText ?? t('permanentCheckbox')
   const title = active.title ?? t('confirmAction')
   const titleId = `confirm-dialog-title-${active.id}`
   const descId = `confirm-dialog-desc-${active.id}`
@@ -88,12 +104,12 @@ export function ConfirmDialogHost(): ReactElement | null {
       className="modal-mask confirm-dialog-mask"
       onMouseDown={(e) => {
         // 仅点击遮罩本身取消；对话框内点击不触发
-        if (e.target === e.currentTarget) settle(active.id, false)
+        if (e.target === e.currentTarget) settle(active.id, 'cancel')
       }}
       onKeyDown={(e) => {
         if (e.key === 'Escape') {
           e.preventDefault()
-          settle(active.id, false)
+          settle(active.id, 'cancel')
         }
       }}
     >
@@ -111,13 +127,31 @@ export function ConfirmDialogHost(): ReactElement | null {
           {active.message}
         </p>
         <div className="modal-actions confirm-dialog-actions">
-          <button type="button" className="btn-secondary" onClick={() => settle(active.id, false)}>
+          {/* 「彻底删除」勾选：仅在调用方声明 permanent 时出现，置于弹窗左下角；
+              勾选后确认键执行物理删除（不进回收站），确认键同步变红警示不可恢复 */}
+          {active.permanent && (
+            <label className="confirm-perm-check">
+              <input
+                type="checkbox"
+                checked={permChecked}
+                onChange={(e) => setPermChecked(e.target.checked)}
+              />
+              <span>{permanentText}</span>
+            </label>
+          )}
+          <button type="button" className="btn-secondary" onClick={() => settle(active.id, 'cancel')}>
             {cancelText}
           </button>
           <button
             type="button"
-            className={tone === 'danger' ? 'btn-danger' : 'btn-primary'}
-            onClick={() => settle(active.id, true)}
+            className={
+              active.permanent && permChecked
+                ? 'btn-danger'
+                : tone === 'danger'
+                  ? 'btn-danger'
+                  : 'btn-primary'
+            }
+            onClick={() => settle(active.id, active.permanent && permChecked ? 'permanent' : 'ok')}
           >
             {confirmText}
           </button>

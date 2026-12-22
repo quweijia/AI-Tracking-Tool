@@ -7,6 +7,7 @@
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { connect as tlsConnect } from 'node:tls'
+import { session } from 'electron'
 import type { Socket } from 'node:net'
 import type { StyleNode } from '../shared/types'
 import { figmaColorToHex } from '../shared/color'
@@ -19,7 +20,8 @@ const MAX_DEPTH = 12
 /* ===== 代理自适应网络层（Node 原生 CONNECT 隧道，与 curl 行为一致）=====
  * 直连 figma.com / 其截图 CDN（s3-alpha.figma.com）在国内网络会被重置。
  * Electron session 代理对 ClashX 等本地代理会偶发 SSL 握手被重置（ERR_CONNECTION_RESET），
- * 故改用 Node http CONNECT 隧道 + TLS：依次尝试 自定义代理 → 环境变量代理 → 本机常用端口 → 直连。
+ * 故改用 Node http CONNECT 隧道 + TLS：
+ * 依次尝试 自定义代理 → 系统代理（含公司 PAC） → 环境变量代理 → 本机常用端口 → 直连。
  */
 /** undefined = 未探测；探测成功后缓存复用，失败时清空重新探测 */
 let cachedProxy: string | null | undefined
@@ -37,32 +39,54 @@ export function setFigmaCustomProxy(proxy: string): void {
 
 const stripScheme = (s: string) => s.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').replace(/\/+$/, '')
 
-function proxyCandidates(): (string | null)[] {
+/** 读取系统代理（macOS/Windows 网络设置，含公司 PAC 配置）：
+ *  Chromium 代理解析器对 api.figma.com 求值，返回形如 "DIRECT" / "PROXY host:port" / "PROXY a;p;b;DIRECT;SOCKS c"。
+ *  仅取 HTTP 代理（PROXY）条目；SOCKS 无法走 HTTP CONNECT 隧道，跳过。浏览器能打开 Figma 时该解析结果同样可用。 */
+async function readSystemProxy(): Promise<string | null> {
+  try {
+    const spec = await session.defaultSession.resolveProxy('https://api.figma.com')
+    for (const part of spec.split(';')) {
+      const m = /^\s*PROXY\s+(\S+)\s*$/i.exec(part)
+      if (m) return stripScheme(m[1])
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+/** 代理探测策略：value 供隧道使用，label 供错误提示展示 */
+interface ProxyStrategy {
+  value: string | null
+  label: string
+}
+
+async function proxyCandidates(): Promise<ProxyStrategy[]> {
   const env =
     process.env.HTTPS_PROXY ||
     process.env.https_proxy ||
     process.env.HTTP_PROXY ||
     process.env.http_proxy ||
     ''
-  const list: (string | null)[] = []
-  if (customProxy) list.push(customProxy) // 1. 用户自定义代理（MCP 管理配置）
-  if (env) list.push(stripScheme(env)) // 2. 环境变量代理
-  const local = '127.0.0.1:7890' // 3. 本机常用代理兜底（ClashX 等）
-  if (!list.includes(local)) list.push(local)
-  list.push(null) // 4. 直连兜底
+  const list: ProxyStrategy[] = []
+  const push = (value: string | null, label: string) => {
+    if (!list.some((s) => s.value === value)) list.push({ value, label })
+  }
+  if (customProxy) push(customProxy, `代理 ${customProxy}`) // 1. 用户自定义代理（MCP 管理配置）
+  const sys = await readSystemProxy()
+  if (sys) push(sys, `系统代理 ${sys}`) // 2. 系统代理（含公司 PAC，浏览器同款解析）
+  if (env) push(stripScheme(env), `环境变量代理 ${stripScheme(env)}`) // 3. 环境变量代理
+  push('127.0.0.1:7890', '本机代理 127.0.0.1:7890') // 4. 本机常用代理兜底（ClashX 等）
+  push(null, '直连') // 5. 直连兜底
   return list
 }
 
 /** 代理链提示文案（列出已尝试的策略，便于定位网络问题） */
-function proxyChainHint(): string {
-  const parts = proxyCandidates().map((p) => {
-    if (!p) return '直连'
-    if (p === '127.0.0.1:7890') return '本机代理 127.0.0.1:7890'
-    return `代理 ${p}`
-  })
+async function proxyChainHint(): Promise<string> {
+  const parts = (await proxyCandidates()).map((s) => s.label)
   return (
     `已依次尝试 ${parts.join(' → ')}。` +
-    '若浏览器能打开 Figma 而应用不行，通常是代理未作用于本应用：请在「设置 → MCP 管理」编辑 Figma 服务，填写可用代理地址（如 http://127.0.0.1:7890 或公司内网代理）后重试'
+    '系统代理（含公司 PAC）已自动纳入探测；若浏览器能打开 Figma 而应用仍失败，通常是需要认证的公司代理或 SOCKS 代理：请在「设置 → MCP 管理」编辑 Figma 服务，填写可用代理地址（如 http://127.0.0.1:7890 或公司代理 host:port）后重试'
   )
 }
 
@@ -177,7 +201,7 @@ export async function proxyFetch(
    *  per-attempt 超时必须显著小于外层总超时，才能在总窗口内完成重试自愈；默认 30s 兼容 AI 大响应场景 */
   perAttemptTimeoutMs = 30000
 ): Promise<Response> {
-  const strategies = proxyCandidates()
+  const strategies = await proxyCandidates()
   if (cachedProxy !== undefined) {
     try {
       return await nodeFetchOnce(url, init, cachedProxy, perAttemptTimeoutMs)
@@ -188,7 +212,7 @@ export async function proxyFetch(
     }
   }
   let lastErr: unknown
-  for (const proxy of strategies) {
+  for (const { value: proxy } of strategies) {
     // 每个策略最多尝试 2 次：本地代理偶发瞬时失败，重试通常即可成功
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
@@ -205,7 +229,7 @@ export async function proxyFetch(
     }
   }
   const msg = lastErr instanceof Error ? lastErr.message : String(lastErr)
-  throw new Error(`${msg}。${proxyChainHint()}`)
+  throw new Error(`${msg}。${await proxyChainHint()}`)
 }
 
 interface FigmaPaint {
@@ -531,9 +555,14 @@ export async function fetchFigmaDesign(input: {
   const scale = input.scale ?? 2
 
   try {
-    const j = await figmaApi<{
-      nodes?: Record<string, { document?: FigmaNode }>
-    }>(`/files/${fileKey}/nodes?ids=${encodeURIComponent(nodeId)}`, pat)
+    // 与 figma:nodeSize 一致加整体超时：proxyFetch 代理探测链最坏耗时数分钟，避免采集互斥位长时间挂死
+    const j = await withNetworkTimeout(
+      figmaApi<{
+        nodes?: Record<string, { document?: FigmaNode }>
+      }>(`/files/${fileKey}/nodes?ids=${encodeURIComponent(nodeId)}`, pat),
+      60000,
+      '读取设计稿数据超时（60 秒）：Figma 网络未连通。若浏览器能打开 Figma 而应用不行，请在「设置 → MCP 管理」编辑 Figma 服务，填写可用代理地址后重试'
+    )
     const entry = j.nodes?.[nodeId] ?? Object.values(j.nodes ?? {})[0]
     let doc = entry?.document
     if (!doc) return { ok: false, message: '未找到 node-id 对应的图层：请确认链接取自当前文件中的 Frame' }
@@ -553,7 +582,11 @@ export async function fetchFigmaDesign(input: {
     const root = walkNode(doc, { x: bbox.x, y: bbox.y }, 0, nodes, counter)
     if (!root) return { ok: false, message: '图层树解析失败，请重试或更换 Frame' }
 
-    const screenshotDataUrl = await fetchFrameScreenshot(pat, fileKey, root.figmaNodeId!, scale)
+    const screenshotDataUrl = await withNetworkTimeout(
+      fetchFrameScreenshot(pat, fileKey, root.figmaNodeId!, scale),
+      120000,
+      '拉取设计稿截图超时（120 秒）：Figma 网络较慢或不可达，请稍后重试'
+    )
     return {
       ok: true,
       message: counter.skipped > 0 ? `设计稿读取完成（超出上限跳过 ${counter.skipped} 个图层）` : '设计稿读取完成',

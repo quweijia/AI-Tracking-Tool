@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { Link } from 'react-router-dom'
 import { useLiveQuery } from 'dexie-react-hooks'
 import type { MouseEvent } from 'react'
-import { db, softDeleteFolders, softDeletePages, captureBatchDeleteUndo, Folder, WalkthroughPage } from '../db'
+import { db, softDeleteFolders, softDeletePages, permanentlyDeleteWalkPages, captureBatchDeleteUndo, setFolderPlatformCascade, Folder, WalkthroughPage, Platform } from '../db'
 import { pushDeleteUndo, pushUndo } from '../dndUndo'
 import { tr } from '../i18n'
 import { showToast } from './Toast'
@@ -46,12 +46,17 @@ export function PageThumb({ path }: { path?: string }) {
   return <img className="page-thumb" src={url} alt="" draggable={false} loading="lazy" />
 }
 
-/** 删除单个页面（软删除进回收站，标注与图片文件保留，可在回收站还原） */
+/** 删除单个页面：默认软删除进回收站（标注与图片文件保留，可还原）；弹窗可选「彻底删除」直接物理清除 */
 async function removePage(pg: WalkthroughPage): Promise<void> {
-  const ok = await confirmDialog({ message: tr('deletePageConfirm', 'pageGrid', { name: pg.pageName }), tone: 'danger' })
-  if (!ok) return
-  await softDeletePages([pg.id])
-  showToast(tr('movedToTrash', 'common'), { tone: 'info' })
+  const choice = await confirmDialog({
+    message: tr('deletePageConfirm', 'pageGrid', { name: pg.pageName }),
+    tone: 'danger',
+    permanent: true
+  })
+  if (choice === 'cancel') return
+  if (choice === 'permanent') await permanentlyDeleteWalkPages([pg.id], true)
+  else await softDeletePages([pg.id])
+  showToast(tr(choice === 'permanent' ? 'deletedForever' : 'movedToTrash', 'common'), { tone: 'info' })
 }
 
 /** 分节折叠头：标题 + 延伸横线 + 线尽头折叠箭头（风格对齐侧边栏分节标签） */
@@ -80,6 +85,8 @@ function SectionHead({ title, open, onToggle }: { title: string; open: boolean; 
 
 interface Props {
   projectId: string
+  /** 项目首个声明端（文件夹未显式声明端时的归属兜底，用于跨端移入确认） */
+  firstPlat?: Platform
   /** 当前网格内的页面（项目根级未分组页面，或某文件夹内页面） */
   pages: WalkthroughPage[]
   /** 当前层级的子文件夹（独立成行展示在页面区上方；批量模式下可勾选） */
@@ -106,6 +113,7 @@ interface Props {
  */
 export default function PageGrid({
   projectId,
+  firstPlat,
   pages,
   folders = [],
   onOpenFolder,
@@ -158,7 +166,7 @@ export default function PageGrid({
       selPageIds.length ? t('batchPagePart', { n: selPageIds.length }) : ''
     ].filter(Boolean)
     const ok = await confirmDialog({ message: t('batchDeleteConfirm', { n: selected.size, parts: parts.join(t('listSep')) }), tone: 'danger' })
-    if (!ok) return
+    if (ok !== 'ok') return
     // 删除前快照（Cmd+Z 撤回）：记录完整数据与图片路径，软删除落库成功后压撤销栈
     const undoData = await captureBatchDeleteUndo(
       selFolders.map((f) => f.id),
@@ -235,22 +243,62 @@ export default function PageGrid({
     }
   }
 
-  /** 拖入文件夹：页面挂到目标文件夹末尾，文件夹挂为目标子级（已防环） */
+  /** 拖入文件夹：页面挂到目标文件夹末尾，文件夹挂为目标子级（已防环）；
+   *  落入另一端的文件夹需二次确认，确认后端随新父级迁移（页面改端 / 文件夹子树级联改端） */
   const moveToFolder = async (targetFolderId: string, d: GridDrag) => {
+    const platLabel = (p: Platform) => tr(`platform_${p}`, 'platformBadge')
+    const folderPlatOf = (f: Folder) => (f.platform ?? firstPlat) as Platform | undefined
+    let crossPlat: Platform | undefined
+    const tf = allFolders.find((x) => x.id === targetFolderId)
+    const to = tf ? folderPlatOf(tf) : undefined
+    // 已在目标层（含残留数据场景）直接跳过，不弹确认
+    if (d.kind === 'page') {
+      const pg0 = pages.find((p) => p.id === d.id)
+      if (!pg0 || pg0.folderId === targetFolderId) return
+    } else {
+      const f0 = allFolders.find((x) => x.id === d.id)
+      if (!f0 || f0.parentId === targetFolderId) return
+    }
+    if (to && d.kind === 'page') {
+      const pg = pages.find((p) => p.id === d.id)
+      if (pg && pg.platform !== to) {
+        const choice = await confirmDialog({
+          title: tr('crossPlatMoveTitle', 'projectDetail'),
+          message: tr('crossPlatMovePage', 'projectDetail', { name: pg.pageName, from: platLabel(pg.platform), to: platLabel(to) })
+        })
+        if (choice !== 'ok') return
+        crossPlat = to
+      }
+    }
+    if (to && d.kind === 'folder') {
+      const f = allFolders.find((x) => x.id === d.id)
+      const from = f ? folderPlatOf(f) : undefined
+      if (f && from && from !== to) {
+        const choice = await confirmDialog({
+          title: tr('crossPlatMoveTitle', 'projectDetail'),
+          message: tr('crossPlatMoveFolder', 'projectDetail', { name: f.name, from: platLabel(from), to: platLabel(to) })
+        })
+        if (choice !== 'ok') return
+        crossPlat = to
+      }
+    }
     if (d.kind === 'page') {
       const pg = pages.find((p) => p.id === d.id)
-      if (!pg || pg.folderId === targetFolderId) return
+      if (!pg) return
       await pushUndo('walk')
       const siblings = await db.pages.where('folderId').equals(targetFolderId).toArray()
       const maxSort = siblings.reduce((m, p) => Math.max(m, p.sortNo ?? 0), 0)
-      await db.pages.update(d.id, { folderId: targetFolderId, sortNo: maxSort + 10 })
+      await db.pages.update(d.id, { folderId: targetFolderId, sortNo: maxSort + 10, ...(crossPlat ? { platform: crossPlat } : {}) })
     } else {
       const f = allFolders.find((x) => x.id === d.id)
-      if (!f || f.parentId === targetFolderId) return
+      if (!f) return
+      // 防环：不能放入自己或自己的子孙
+      if (f.id === targetFolderId || folderIsDescendant(targetFolderId, d.id)) return
       await pushUndo('walk')
       const siblings = await db.folders.where('parentId').equals(targetFolderId).toArray()
       const maxSort = siblings.reduce((m, x) => Math.max(m, x.sortNo ?? 0), 0)
       await db.folders.update(d.id, { parentId: targetFolderId, sortNo: maxSort + 10 })
+      if (crossPlat) await setFolderPlatformCascade(d.id, crossPlat)
     }
   }
 

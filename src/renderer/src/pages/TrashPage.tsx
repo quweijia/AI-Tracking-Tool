@@ -297,7 +297,7 @@ export default function TrashPage() {
         : t('confirmEmptyMsg', { count: targets.length, objects, attachments }),
       tone: 'danger'
     })
-    if (!ok) return
+    if (ok !== 'ok') return
     setBusy(true)
     try {
       const res = await purgeByMode(productMode, targets)

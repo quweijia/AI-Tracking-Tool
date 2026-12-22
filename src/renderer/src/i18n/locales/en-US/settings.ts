@@ -9,6 +9,8 @@ export default {
   del: 'Delete',
   testing: 'Testing...',
   testConn: 'Test connection',
+  showSecret: 'Show',
+  hideSecret: 'Hide',
   // Model modal
   editModel: 'Edit Model',
   addModel: 'Add Model',

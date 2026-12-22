@@ -87,6 +87,9 @@ export default {
   pageCount: '页面数量：',
   totalAnnotations: '标注总数：',
   exportHTML: '导出 HTML 报告',
+  // 一体式下拉按钮：主按钮文案随当前导出目标变化（右侧箭头展开菜单切换）
+  exportHtmlBtnLocal: '导出 HTML 报告到本地',
+  exportHtmlBtnServer: '导出 HTML 报告到服务器',
   exporting: '正在生成报告...',
   creatingDoc: '创建中...',
   reportContent: '报告内容说明',

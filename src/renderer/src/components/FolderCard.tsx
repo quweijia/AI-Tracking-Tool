@@ -92,11 +92,28 @@ export default function FolderCard({
   dndDrop = null
 }: Props) {
   const { t } = useTranslation('folderCard')
-  // 封面取文件夹内前 3 个页面缩略图（与侧边栏排序一致）；latest 取内容最近更新时间
+  // 封面取文件夹子树内前 3 个页面缩略图（与侧边栏排序一致）；latest 取内容最近更新时间。
+  // 数量为整棵子树统计：父级文件夹 = 直属页面 + 所有子文件夹页面之和
   const info = useLiveQuery(
     async () => {
-      const pages = (await db.pages.where('folderId').equals(folder.id).toArray())
-        .filter((p) => !p.deletedAt)
+      const [allFolders, allPages] = await Promise.all([db.folders.toArray(), db.pages.toArray()])
+      const childrenOf = new Map<string, string[]>()
+      for (const f of allFolders) {
+        if (f.deletedAt) continue
+        const parentKey = f.parentId ?? ''
+        const list = childrenOf.get(parentKey) ?? []
+        list.push(f.id)
+        childrenOf.set(parentKey, list)
+      }
+      const subtree: string[] = []
+      const walk = (id: string) => {
+        subtree.push(id)
+        for (const cid of childrenOf.get(id) ?? []) walk(cid)
+      }
+      walk(folder.id)
+      const idSet = new Set(subtree)
+      const pages = allPages
+        .filter((p) => !p.deletedAt && p.folderId !== undefined && idSet.has(p.folderId))
         .sort(bySort)
       const latest = pages.reduce((m, p) => Math.max(m, p.updatedAt ?? p.createdAt), folder.createdAt)
       return { sample: pages.slice(0, 3), count: pages.length, latest }
@@ -118,7 +135,7 @@ export default function FolderCard({
     e.preventDefault()
     e.stopPropagation()
     const ok = await confirmDialog({ message: t('deleteConfirm', { name: folder.name }), tone: 'danger' })
-    if (!ok) return
+    if (ok !== 'ok') return
     await softDeleteFolders([folder.id])
     showToast(t('common:movedToTrash'), { tone: 'info' })
   }
@@ -173,6 +190,9 @@ export default function FolderCard({
           </span>
           <span className="folder-name" title={folder.name}>
             {folder.name}
+          </span>
+          <span className="folder-count" title={t('fileCount', { count: info?.count ?? 0 })}>
+            {t('fileCount', { count: info?.count ?? 0 })}
           </span>
         </span>
         <span className="folder-time">

@@ -542,11 +542,11 @@ function normalizeIssues(
       y: box.y,
       width: box.width,
       height: box.height,
-      // 240 = 原 200 上限 + 末尾命中技能标注【命中技能：技能名称】的预留空间（模块2/3 依赖标注完整）；
-      // 定位偏差（越界钳位超过 5px 容差）时在描述末尾附人工复核提示
+      // 精简输出：正文 150 = 原 240 收紧（prompt 已限 40 字），预留末尾【命中技能：…】标注空间
+      // （模块2/3 依赖标注完整）；定位偏差（越界钳位超过 5px 容差）时在描述末尾附人工复核提示
       description: suspicious
-        ? `${description.slice(0, 214)}【定位偏差较大，建议人工复核】`
-        : description.slice(0, 240),
+        ? `${description.slice(0, 124)}【定位偏差较大，建议人工复核】`
+        : description.slice(0, 150),
       severity: SEVERITIES.includes(String(o.severity))
         ? (String(o.severity) as AIAnnotation['severity'])
         : 'minor',
@@ -554,8 +554,8 @@ function normalizeIssues(
         ? (String(o.category) as AIAnnotation['category'])
         : 'spacing',
       suggestion: {
-        current: String(sug.current ?? '').slice(0, 300),
-        fix: String(sug.fix ?? '').slice(0, 300),
+        current: String(sug.current ?? '').slice(0, 80),
+        fix: String(sug.fix ?? '').slice(0, 80),
         properties: String(sug.properties ?? '').slice(0, 120) || undefined
       },
       ...(level ? { level, levelReason } : {})
@@ -601,12 +601,12 @@ const SYSTEM_PROMPT = `你是资深 UI 设计师，正在对开发实现页面�
 - 越界处理：坐标不得超出图片宽高（0 ≤ x ≤ 图片宽，0 ≤ y ≤ 图片高）；越界值会被直接丢弃，请务必按图片实际尺寸输出
 - 误差锚定：优先识别元素边缘（文字的左/右边缘、按钮外框边缘、图标外接矩形边缘），不要把坐标锚在元素中心点，以降低偏移
 - 坐标定位前的网格粗定位：先把图片均匀划分为 10×10 网格（想象叠加 10 行 10 列透明网格线），确定问题元素落在第几行第几列，再换算成像素：x ≈ (列-0.5)/10 × 图片宽，y ≈ (行-0.5)/10 × 图片高，最后在网格内按元素真实边缘细化到像素。y 坐标务必按图片完整高度计算——图片可能是长页或区段图，不要把所有元素都定位到图片上部；x 坐标同理按元素实际水平位置计算，元素在左侧就输出小值、居中就在图片宽的一半附近，不要都挤在页面中部
-- description：一句话中文问题描述，站在设计师视角说清「哪里、和设计稿相比怎么了」
+- description：中文一句话问题描述，不超过 40 字，直接说「哪里 + 与设计稿相比怎么了」；不要写推理分析过程、不要描述设计稿正确一侧的对照、不要罗列周边正常元素
 - severity：major=明显影响视觉/可用，必须改；minor=一般差异，应该改；suggestion=可优化的细节
 - category：typography=文字类与排版 / spacing=对齐布局与间距 / color=色彩 / style=图标图片与组件状态样式 / interaction=交互状态缺失（如 hover/禁用/报错态）/ compatibility=适配异常。按问题最贴切的一项选择
 - level：问题分级，每条必填。"required"=设计稿与开发图肉眼可见不一致的正式缺陷；"optional"=两张图视觉一致的对比度/WCAG 类提示或疑似误判的组件缺失，仅供评审参考，不作为缺陷
-- levelReason：level="optional" 时必填，一句话说明判定理由（如「设计稿与开发图视觉一致，仅无障碍规范不达标，属于设计选型，仅供评审参考」）；level="required" 时不输出该字段
-- suggestion：current=开发现状描述，fix=建议改法，properties=涉及的 CSS 属性（可选，如 color、line-height、text-overflow）
+- levelReason：level="optional" 时必填，一句话说明判定理由（不超过 30 字）；level="required" 时不输出该字段
+- suggestion：current=开发现状（不超过 40 字），fix=建议改法（不超过 40 字），properties=涉及的 CSS 属性（可选，如 color、line-height、text-overflow）
 - 控制在 15 个问题以内，按影响从大到小排序；对比后确实无问题时输出 {"issues":[]}`
 
 /** 定点分析模式附加规则：接在基础走查规则之后（复用同一输出格式与分级规则，仅收窄校验范围） */
@@ -640,10 +640,13 @@ function walkOptionsPrompt(wo: WalkOptionsInput | undefined): string {
   } else {
     parts.push('检查深度为标准模式：报告中等及以上影响的视觉问题。')
   }
-  if (wo.style === 'concise') {
-    parts.push('输出风格为简洁模式：description 用一句话说清问题，不展开分析。')
-  } else {
+  if (wo.style === 'detailed') {
     parts.push('输出风格为详细模式：description 中说明问题定位（哪个元素/区域）、产生原因与影响。')
+  } else {
+    // 简洁为默认（渲染层走查不传 style）：短描述直接减少输出 token，识别耗时随输出量明显下降
+    parts.push(
+      '输出风格为简洁模式：description 一句话（不超过 40 字）说清问题即可，不展开分析、不写推理过程。'
+    )
   }
   if (wo.analysisLabels?.length) {
     parts.push(
@@ -771,6 +774,12 @@ function registerAiHandlers(): void {
     }
   )
 
+  /** 同页识别请求竞态控制：记录每个 pageName 的最新请求序号。
+   *  中断后重新识别 / 同页重复发起时，旧请求即刻标记「过期」——停止广播进度、提前结束分段循环，
+   *  避免旧请求的进度事件与新任务来回覆盖（进度时间与接收字数闪烁） */
+  const activeReqByPage = new Map<string, number>()
+  let reqSeq = 0
+
   // AI 识别走查问题：输入设计稿 + 开发截图（data URL），输出候选标注
   ipcMain.handle(
     'ai:annotate',
@@ -788,6 +797,11 @@ function registerAiHandlers(): void {
         walkOptions?: WalkOptionsInput
       }
     ): Promise<{ ok: boolean; issues?: AIAnnotation[]; message: string }> => {
+      // 注册为该页面的最新识别请求：旧请求在 onProgress/分段循环中检测到过期即退出
+      const reqKey = input.pageName || ''
+      const myReq = ++reqSeq
+      activeReqByPage.set(reqKey, myReq)
+      const isStale = (): boolean => activeReqByPage.get(reqKey) !== myReq
       try {
         const model = getModel(input.modelId)
         if (!model.vision) {
@@ -836,6 +850,8 @@ function registerAiHandlers(): void {
           stream: true as const,
           idleMs: 60000,
           onProgress: (chars: number): void => {
+            // 请求已过期（同页发起了新识别）：停止广播进度，防止旧进度覆盖新任务提示
+            if (isStale()) return
             const now = Date.now()
             if (now - lastEmit < 500) return // 节流 500ms
             lastEmit = now
@@ -852,6 +868,11 @@ function registerAiHandlers(): void {
         // 模型 max_token 上限 200K，识别请求放宽到 16384，
         // 避免思考型模型把 token 耗在 reasoning 上导致 JSON 被截断
         for (let i = 0; i < nSeg; i++) {
+          // 请求已过期：不再继续后续分段请求（已发出的当前段结果同样会被渲染层丢弃）
+          if (isStale()) {
+            lastErr = new Error('该页面的识别请求已被新的识别取代')
+            break
+          }
           const dSeg = designSegs[i]
           const sSeg = shotSegs[i]
           const designSegImg = cropSegment(designPre, dSeg)
@@ -955,9 +976,14 @@ function registerAiHandlers(): void {
           issues.push(it)
         }
         const segStat = nSeg > 1 && okSegs < nSeg ? `（${okSegs}/${nSeg} 段成功）` : ''
+        // 请求已过期（同页发起了新识别）：结果作废，由新请求接管
+        if (isStale()) return { ok: false, message: '该页面的识别请求已被新的识别取代' }
         return { ok: true, issues, message: `识别完成，共 ${issues.length} 条候选${segStat}` }
       } catch (err) {
         return { ok: false, message: err instanceof Error ? err.message : String(err) }
+      } finally {
+        // 仅当自己仍是该页面最新请求时清理登记，避免误删新请求
+        if (activeReqByPage.get(input.pageName || '') === myReq) activeReqByPage.delete(input.pageName || '')
       }
     }
   )
@@ -980,6 +1006,11 @@ function registerAiHandlers(): void {
         region: { id: string; note?: string; x: number; y: number; width: number; height: number }
       }
     ): Promise<{ ok: boolean; issues?: AIAnnotation[]; message: string }> => {
+      // 注册为该页面的最新识别请求：与全图识别共用同一竞态控制（旧请求过期即停止进度/作废结果）
+      const reqKey = input.pageName || ''
+      const myReq = ++reqSeq
+      activeReqByPage.set(reqKey, myReq)
+      const isStale = (): boolean => activeReqByPage.get(reqKey) !== myReq
       try {
         const model = getModel(input.modelId)
         if (!model.vision) {
@@ -1038,6 +1069,8 @@ function registerAiHandlers(): void {
           stream: true as const,
           idleMs: 60000,
           onProgress: (chars: number): void => {
+            // 请求已过期（同页发起了新识别）：停止广播进度
+            if (isStale()) return
             const now = Date.now()
             if (now - lastEmit < 500) return // 节流 500ms
             lastEmit = now
@@ -1045,6 +1078,8 @@ function registerAiHandlers(): void {
           }
         }
         const first = await callChat(model, messages, 16384, 600000, undefined, chatOpts)
+        // 请求已过期：结果作废，由新请求接管
+        if (isStale()) return { ok: false, message: '该页面的识别请求已被新的识别取代' }
         let raw: unknown
         try {
           raw = extractJson(first.text).issues
@@ -1061,6 +1096,8 @@ function registerAiHandlers(): void {
           )
           raw = extractJson(retry.text).issues
         }
+        // 请求已过期（同页发起了新识别）：结果作废，由新请求接管
+        if (isStale()) return { ok: false, message: '该页面的识别请求已被新的识别取代' }
         // 裁剪图归一化 → 整页归一化：先还原到送图基准像素并加上裁剪框偏移，再 ÷ 基准宽高
         const segIssues = normalizeIssues(raw, {
           design: segmentImageInfo(designCrop),
@@ -1084,6 +1121,9 @@ function registerAiHandlers(): void {
         return { ok: true, issues, message: `区域识别完成，共 ${issues.length} 条候选` }
       } catch (err) {
         return { ok: false, message: err instanceof Error ? err.message : String(err) }
+      } finally {
+        // 仅当自己仍是该页面最新请求时清理登记，避免误删新请求
+        if (activeReqByPage.get(input.pageName || '') === myReq) activeReqByPage.delete(input.pageName || '')
       }
     }
   )

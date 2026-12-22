@@ -10,9 +10,7 @@ import {
   IssueStatus,
   ISSUE_STATUS_LABELS,
   CATEGORY_LABELS,
-  SEVERITY_LABELS,
-  Severity,
-  TargetImage
+  Severity
 } from '../db'
 import USelect from './USelect'
 import SourceBadge from './SourceBadge'
@@ -29,8 +27,6 @@ interface Props {
   onEdit: (issue: Issue) => void
   /** 复验（可选：产品模式不提供复验，不传则隐藏复验按钮） */
   onReverify?: (issue: Issue) => void
-  /** 快捷添加（自动走查模式不提供：新增的手动标注不会出现在走查清单中） */
-  onAdd?: (fields: { description: string; severity: Severity; category: Category; targetImage: TargetImage }) => void
   onClose: () => void
   /** 状态变更回调覆盖（默认使用 db.issues.update + touchPage；传入则使用覆盖逻辑） */
   onStatusChange?: (issue: Issue, status: IssueStatus) => Promise<void> | void
@@ -60,14 +56,9 @@ const DRAWER_DEFAULT_W = 400
 const drawerWidthKey = (product: boolean) => `ui-check.drawer-width.${product ? 'product' : 'walk'}`
 
 /** 对比页右侧的问题标注面板，可与双图对比同时查看 */
-export default function IssueDrawer({ issues, onHighlight, onEdit, onReverify, onAdd, onClose, onStatusChange, onDeleteOne, onClearByType, showCategoryTabs, specMenuOn = true }: Props) {
+export default function IssueDrawer({ issues, onHighlight, onEdit, onReverify, onClose, onStatusChange, onDeleteOne, onClearByType, showCategoryTabs, specMenuOn = true }: Props) {
   const { t } = useTranslation('issueDrawer')
   const [filter, setFilter] = useState<DrawerFilter>('all')
-  const [showAdd, setShowAdd] = useState(false)
-  const [description, setDescription] = useState('')
-  const [severity, setSeverity] = useState<Severity>('minor')
-  const [category, setCategory] = useState<Category>('spacing')
-  const [targetImage, setTargetImage] = useState<TargetImage>('screenshot')
   /** 来源筛选（结构化/视觉/Token/清单/无障碍/手动）与折叠的分类组 */
   const [sourceFilter, setSourceFilter] = useState<'all' | DrawerSource>('all')
   /** 标注分类筛选（产品标注模式：替代来源筛选 tab） */
@@ -179,14 +170,6 @@ export default function IssueDrawer({ issues, onHighlight, onEdit, onReverify, o
     catList.length >= 2
       ? [{ value: 'all', label: t('categoryAll') }, ...catList.map((c) => ({ value: c, label: catLabel(c) }))]
       : []
-
-  const submitAdd = () => {
-    const trimmed = description.trim()
-    if (!trimmed || !onAdd) return
-    onAdd({ description: trimmed, severity, category, targetImage })
-    setDescription('')
-    setShowAdd(false)
-  }
 
   const updateStatus = async (issue: Issue, status: IssueStatus) => {
     if (onStatusChange) {
@@ -304,11 +287,6 @@ export default function IssueDrawer({ issues, onHighlight, onEdit, onReverify, o
           >
             {t('clear')}
           </button>
-          {onAdd && (
-            <button className="btn-text" onClick={() => setShowAdd(!showAdd)}>
-              {showAdd ? t('collapseForm') : t('add')}
-            </button>
-          )}
           <button className="drawer-close" onClick={onClose} title={t('closeTip')}>
             ×
           </button>
@@ -352,46 +330,6 @@ export default function IssueDrawer({ issues, onHighlight, onEdit, onReverify, o
                   {tab.label}
                 </button>
               ))}
-        </div>
-      )}
-
-      {showAdd && onAdd && (
-        <div className="drawer-add-form">
-          <input
-            className="input"
-            placeholder={t('descriptionPlaceholder')}
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && submitAdd()}
-          />
-          <div className="drawer-add-row">
-            <USelect
-              value={category}
-              onChange={(v) => setCategory(v as Category)}
-              options={(Object.keys(CATEGORY_LABELS) as Category[]).map((k) => ({ value: k, label: catLabel(k) }))}
-            />
-            <USelect
-              value={severity}
-              onChange={(v) => setSeverity(v as Severity)}
-              options={(Object.keys(SEVERITY_LABELS) as Severity[]).map((k) => ({ value: k, label: sevLabel(k) }))}
-            />
-            <USelect
-              value={targetImage}
-              onChange={(v) => setTargetImage(v as TargetImage)}
-              options={[
-                { value: 'screenshot', label: t('devScreenshot') },
-                { value: 'design', label: t('design') }
-              ]}
-            />
-          </div>
-          <div className="drawer-add-row">
-            <button className="btn-primary" onClick={submitAdd} disabled={!description.trim()}>
-              {t('add')}
-            </button>
-            <button className="btn-secondary" onClick={() => setShowAdd(false)}>
-              {t('cancel')}
-            </button>
-          </div>
         </div>
       )}
 
@@ -439,7 +377,7 @@ export default function IssueDrawer({ issues, onHighlight, onEdit, onReverify, o
             >
               {/* 序号独立列 + 问题描述同行，状态选择器固定右上角 */}
               <div className="drawer-item-head">
-                <span className={`anno-circle severity-${issue.severity}`}>{no}</span>
+                <span className={`anno-circle severity-${issue.severity}${issue.status === 'fixed' ? ' status-fixed' : ''}`}>{no}</span>
                 <div className="drawer-item-main">
                   {issue.shape === 'picker' && !issue.description && (issue.sampleA || issue.sampleB) ? (
                     /* 吸色标注：色块 + 色值文本（无描述时的标题回退） */

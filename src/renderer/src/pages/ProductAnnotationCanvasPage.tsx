@@ -280,7 +280,7 @@ function ThumbnailSidebar({
       message: t('deletePageConfirm', { name: page.name }),
       tone: 'danger',
     })
-    if (!ok) return
+    if (ok !== 'ok') return
     // 快照页面及其标注/问题后删除，轻提示内「撤销」可一键恢复
     const [pageAnnos, pageIssues] = await Promise.all([
       productDb.annotations.where('pageId').equals(pageId).toArray(),
@@ -1262,7 +1262,7 @@ export default function ProductAnnotationCanvasPage() {
       message: t('replaceImageConfirm'),
       tone: 'danger',
     })
-    if (!ok) return
+    if (ok !== 'ok') return
     replaceInputRef.current?.click()
   }
   const handleReplaceImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1283,7 +1283,7 @@ export default function ProductAnnotationCanvasPage() {
       message: t('replaceImageConfirm'),
       tone: 'danger',
     }).then((ok) => {
-      if (!ok) return
+      if (ok !== 'ok') return
       setCaptureUrlInput('')
       setShowCaptureUrl(true)
     })
@@ -1514,7 +1514,7 @@ export default function ProductAnnotationCanvasPage() {
       message: t('deletePageConfirm', { name: annotationSet.name }),
       tone: 'danger'
     })
-    if (!ok) return
+    if (ok !== 'ok') return
     // 级联删除
     const pages = await productDb.pages.where('setId').equals(annotationSet.id).toArray()
     const pageIds = pages.map((p) => p.id)
@@ -1776,7 +1776,6 @@ export default function ProductAnnotationCanvasPage() {
               issues={issues}
               onHighlight={handleFlash}
               onEdit={(issue) => setEditingIssue(issue)}
-              onAdd={undefined}
               onReverify={undefined}
               onStatusChange={handleStatusChange}
               onDeleteOne={handleDeleteOne}

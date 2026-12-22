@@ -90,12 +90,29 @@ export default {
   webPickCancel: 'Cancel picking',
   pickDesc: 'Picked element {{tag}} "{{text}}"',
   pickSaved: 'Annotation created from picked element {{tag}} "{{text}}"; add details in the dialog',
+  // Continuous picking: each pick persists and opens the editor; picking resumes when it closes
+  pickSavedCount: '{{count}} annotation(s) saved. Keep clicking to pick more; press ESC or click the pick button again to exit',
+  pickDone: 'Picking finished — {{count}} annotation(s) created',
   pickNeedShot: 'Picked elements are annotated on the dev screenshot — run a walkthrough capture first',
   pickCancelled: 'Picking cancelled',
   pickNavAborted: 'Page navigated away, picking aborted',
-  // Coordinate consistency check (on pick persist): warns only, never blocks saving
-  pickDrift: 'Annotation saved, but page height differs from capture by {{px}}px — coordinates may be offset',
+  // Pick gate: layout calibration failed (guest layout width ≠ capture basis width, coords would
+  // be offset) — abort picking
+  pickCalibFailed: 'Page layout is not aligned with the screenshot basis. Pick cancelled — refresh the page and try again',
+  // Click-time layout check: transient guest layout-width mismatch (zoom/element-size window) —
+  // discard this pick and stay in picking mode
+  pickMismatch: 'Page layout was not settled yet (layout width {{actual}} ≠ basis {{expected}}). Nothing saved — picking resumed, click the target again',
+  // Coordinate consistency check (on pick persist): warns only on horizontal drift; vertical
+  // coords are normalized against the stitched-screenshot coverage height, so no drift check there
   pickDriftWide: 'Annotation saved, but picked coordinates exceed the dev screenshot width and may be clipped',
+  pickDriftLayout: 'Annotation saved, but the page layout width differed from the screenshot basis at pick time; the position may be offset',
+  // Content consistency check (on pick persist): live frame vs same-position screenshot pixels above threshold
+  pickContentDiff: 'Annotation saved, but the page content differs from the dev screenshot (the page changed after capture); the position may be offset — recapture and pick again',
+  // Content-drift auto-fix: on mismatch, recapture the full page and re-anchor this annotation to
+  // the new screenshot (pickContentDiff warning only shows when the auto-fix itself fails)
+  pickAutoRecaptured: 'Page content differed from the screenshot — re-captured automatically and re-anchored this annotation; subsequent picks use the new screenshot',
+  // Screenshot freshness gate (on pick start): current page already differs from the screenshot top strip
+  pickStaleShot: 'Screenshot may be stale: the page has changed since capture and annotations may drift — re-capture before picking',
   // Re-verification locate (stage 4): relocate a picked element in the web view from its editor
   locateReloading: 'Reloading the page as captured…',
   locateReloadTimeout: 'Page load timed out; locate aborted',

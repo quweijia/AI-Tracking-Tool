@@ -30,8 +30,12 @@ export function isLoginUrl(url: string): boolean {
 export interface DevBrowserHandle {
   /** 重新加载当前页面 */
   reload: () => void
-  /** 执行一次采集：滚动置顶 →（整页模式临时拉高）→ DOM 采集 → 截图 → 还原；designHeight 为设计稿高度（如 Figma 画板高度），提供时整页截图严格按该高度采集 */
-  runCapture: (fullPage: boolean, designHeight?: number) => Promise<CaptureResult>
+  /** 执行一次采集：滚动置顶 →（整页模式临时拉高）→ DOM 采集 → 截图 → 还原；designHeight 为设计稿高度（如 Figma 画板高度），提供时整页截图严格按该高度采集；onProgress 为长图拼接进度回调（已完成片数/总片数） */
+  runCapture: (
+    fullPage: boolean,
+    designHeight?: number,
+    onProgress?: (done: number, total: number) => void
+  ) => Promise<CaptureResult>
   /** 当前页面 URL（含站内跳转） */
   getUrl: () => string
   /** webview guest 进程的 webContentsId（未挂载返回 -1） */
@@ -42,10 +46,20 @@ export interface DevBrowserHandle {
   loadUrl: (target: string) => void
   /** 进入元素拾取模式：注入拾取脚本并等待页内点击/ESC（轮询通道无总超时，宿主可 cancelPick）。
    *  支持同源 iframe 内元素拾取（坐标换算为顶层文档坐标并带 framePath）；跨源 iframe 拾取外框。
-   *  返回 picked/cancelled；拾取期间整页跳转导致脚本随旧文档销毁时返回 navigated；未挂载抛错 */
-  startPick: () => Promise<PickOutcome>
+   *  expectedWidth：采集基准宽（可选），传入后点击时刻同步校验 guest 布局宽，失配返回
+   *  mismatch（载荷不可信）。返回 picked/cancelled/mismatch；拾取期间整页跳转导致脚本随旧
+   *  文档销毁时返回 navigated；未挂载抛错 */
+  startPick: (expectedWidth?: number) => Promise<PickOutcome>
   /** 取消进行中的拾取（宿主侧置位，页内监听/高亮由取消脚本清理） */
   cancelPick: () => void
+  /** 拾取前布局校准：确保 guest 布局宽 == 视口宽（与截图坐标系一致）。dom-ready 时的一次性
+   *  自校正可能因慢样式/懒加载未收敛且失败后不再重试，布局停在错误宽度会让拾取 docRect 与
+   *  截图坐标系错位（标注整体偏移），拾取入口须先经此校准；返回是否已对齐 */
+  recalibrate: () => Promise<boolean>
+  /** 捕获当前视口画面（dataURL）：拾取落库时与截图同位置做像素比对（内容一致性校验，
+   *  页面在采集后发生变化时提示重新采集）。拾取点击后调用（页内高亮已同步清理，画面干净）；
+   *  未挂载/失败返回 null（校验视为不可用，不提示） */
+  captureFrame: () => Promise<string | null>
 }
 
 interface DevBrowserProps {
@@ -55,6 +69,9 @@ interface DevBrowserProps {
   viewport: { width: number; height: number }
   /** 显示缩放（元素宽 / 视口宽）：采集面板 ≤1；网页视图与设计画板同视觉比例（可 >1） */
   displayScale: number
+  /** 舞台水平锚定：缺省居中（margin auto）；拾取覆盖层传 true 改左上角锚定——宿主截图
+   *  zoom<1 时左上角缩放无居中，舞台仍居中会让内容与回显框/截图横向错位（缩小画必现） */
+  alignStart?: boolean
   /** 加载失败回调 */
   onFail?: (message: string) => void
   /** 加载状态变化 */
@@ -70,6 +87,8 @@ interface DevBrowserProps {
   /** 交互式浏览模式（网页视图）：友好加载失败提示与重试、http(s) 导航守卫；缺省 false 时
    *  行为与旧版完全一致（隐藏采集链路零改动） */
   interactive?: boolean
+  /** 整页拼接采集进行中：暂停缩略镜像刷新（零并发 capturePage，不干扰采集热路径），镜像停在最后一帧 */
+  suspendPreview?: boolean
 }
 
 /** 地址/导航 URL 规范化：无协议时补 https://；仅放行 http/https（file:/javascript: 等一律拒绝，返回 null） */
@@ -115,6 +134,19 @@ function loadImageEl(dataUrl: string): Promise<HTMLImageElement> {
   })
 }
 
+/** Chromium zoomFactor 下限 0.25：低于它的 setZoomFactor 会被 Chromium 钳到 0.25。
+ * 实测（弹窗采集槽位 314px、设计视口 1440 → displayScale≈0.218）：zoom 写入全部落为
+ * 0.25，guest 布局宽 = 314/0.25 = 1256 ≠ 1440，页面按窄视口重排；校正向更低 zoom 迭代
+ * 全部被钳 → innerWidth 恒 1256、校正值指数衰减（0.218→0.126→…），采集永远失配。
+ * 对策：webview 元素尺寸与 zoom 一律取 max(displayScale, 0.25)，guest 布局宽保持等于
+ * 设计视口宽；元素超出舞台的部分由容器 overflow:hidden 裁切（预览右/底少量裁切仅影响
+ * 观感，采集坐标系不受影响） */
+export const MIN_GUEST_ZOOM = 0.25
+
+/** 缩略镜像节奏：首帧间隔 / 常规刷新间隔（ms）。仅低缩放槽位（displayScale < 0.25）启用 */
+const MIRROR_FIRST_DELAY = 200
+const MIRROR_INTERVAL = 500
+
 /** 校正互斥队列：加载期（dom-ready）与采集期校正可能并发，setZoomFactor 互相覆盖会让
  * 探测值抖动不收敛——同一时刻只允许一个校正流程执行（后者排队等待前者完成，前者抛错不阻断队列） */
 let layoutCalibrationQueue: Promise<unknown> = Promise.resolve()
@@ -141,8 +173,16 @@ const RESIZE_DISPATCH_SCRIPT =
  *   阶段完成（此时用户注意力在加载中，跳变不显眼）；不收敛不抛错（页面可能仍在渲染），
  *   交给采集期最终校验；
  * - false（采集期，runCapture 路径调用）：失配时仅允许一次校正 + 更长沉降等待后复验，
- *   仍失配即中止报错——绝不产出视口失真的截图（内容放大/缩小、白屏）。 */
-async function ensureGuestLayoutWidth(webview: Electron.WebviewTag, cssWidth: number, allowFix = false): Promise<number> {
+ *   仍失配即中止报错——绝不产出视口失真的截图（内容放大/缩小、白屏）。
+ * anchorZoom（可选）：失败/写入无响应时恢复的基准 zoom（= guestZoom），避免 getZoomFactor
+ * 残留衰减中间值；任一轮校正若 innerWidth 在写入前后纹丝不动（写入被钳位/丢弃），立即
+ * 中止——继续迭代只会让校正值指数衰减（实测 0.218→0.126 数轮）而 guest 布局不变。 */
+async function ensureGuestLayoutWidth(
+  webview: Electron.WebviewTag,
+  cssWidth: number,
+  allowFix = false,
+  anchorZoom = 0
+): Promise<number> {
   // 排队等待进行中的校正完成
   const prev = layoutCalibrationQueue
   let release = (): void => undefined
@@ -150,6 +190,16 @@ async function ensureGuestLayoutWidth(webview: Electron.WebviewTag, cssWidth: nu
     release = resolveRelease
   })
   await prev.catch(() => undefined)
+  // 失败恢复：恢复锚定 zoom，防止 getZoomFactor 残留衰减中间值误导后续流程
+  const restoreAnchor = (): void => {
+    if (anchorZoom > 0) {
+      try {
+        webview.setZoomFactor(anchorZoom)
+      } catch {
+        // attach 前调用会抛错：忽略
+      }
+    }
+  }
   try {
     const probe = async (): Promise<{ iw: number; zoom: number }> => ({
       iw: Number(await execJs(webview, 'window.innerWidth')),
@@ -158,34 +208,100 @@ async function ensureGuestLayoutWidth(webview: Electron.WebviewTag, cssWidth: nu
     let { iw, zoom } = await probe()
     // 已收敛（含健康环境）：直接返回现值，无操作、无视觉跳变
     if (Math.abs(iw - cssWidth) <= 2) return zoom
+    // Chromium zoom 下限预检：需要的 zoom 低于 MIN_GUEST_ZOOM 时任何写入都会被钳成
+    // 0.25、innerWidth 永达不到目标（元素尺寸已由 guestZoom 下限兜底，此处为异常
+    // 环境兜底）——立即中止，不空转
+    if ((iw * zoom) / cssWidth < MIN_GUEST_ZOOM) {
+      restoreAnchor()
+      throw new Error(
+        `${tr('guestLayoutMismatch', 'devBrowser')}（实测 innerWidth=${iw}，目标=${cssWidth}，需 zoom 低于 Chromium 下限 ${MIN_GUEST_ZOOM}）`
+      )
+    }
     const applyFix = async (): Promise<void> => {
       const needed = (iw * zoom) / cssWidth
       console.log(`[DevBrowser] guest 布局自校正: innerWidth=${iw} 目标=${cssWidth}，zoom ${zoom} -> ${needed}`)
       webview.setZoomFactor(needed)
-      // 采集期给更长沉降时间：setZoom 引发 guest 重排 + 合成器重光栅化，等稳后再复验/截图
-      await wait(allowFix ? 300 : 600)
+      // setZoom 引发 guest 重排 + 合成器重光栅化，个别环境下 webview 表面 resize 有明显
+      // 滞后（实测 boost 切换后表面残留旧尺寸数秒，innerWidth 迟迟不变）——固定等待一次
+      // 会误判「写入未生效」。改为轮询至收敛：加载期 ≤1.5s、采集期 ≤3.5s
+      const settleBudget = allowFix ? 1500 : 3500
+      const settleStart = Date.now()
+      let cur = iw
+      while (Date.now() - settleStart < settleBudget) {
+        await wait(150)
+        cur = Number(await execJs(webview, 'window.innerWidth'))
+        if (Math.abs(cur - cssWidth) <= 2) break
+      }
       // 通知宽度自适应脚本按校正后的布局宽重算（见 RESIZE_DISPATCH_SCRIPT 注释），再留出
       // 重排沉降后复验——否则探测的 innerWidth 已收敛但页面内容仍按校正前宽度渲染
       await execJs(webview, RESIZE_DISPATCH_SCRIPT).catch(() => undefined)
       await wait(allowFix ? 150 : 300)
-      ;({ iw, zoom } = await probe())
+      const re = await probe()
+      iw = re.iw
+      zoom = re.zoom
     }
     if (!allowFix) {
-      // 采集期：一次校正机会（正常时加载期已收敛，此处仅为环境漂移兜底），复验失败即中止
+      // 采集期：一次校正机会（正常时加载期已收敛，此处仅为环境漂移兜底），复验失败即中止；
+      // innerWidth 写入前后不动 = 写入被钳位/丢弃，注明于错误信息
+      const before = iw
       await applyFix()
       if (Math.abs(iw - cssWidth) > 2) {
-        throw new Error(`${tr('guestLayoutMismatch', 'devBrowser')}（实测 innerWidth=${iw}，目标=${cssWidth}）`)
+        restoreAnchor()
+        throw new Error(
+          `${tr('guestLayoutMismatch', 'devBrowser')}（实测 innerWidth=${iw}，目标=${cssWidth}${Math.abs(iw - before) < 1 ? '，zoom 写入未生效' : ''}）`
+        )
       }
       return zoom
     }
-    // 加载期：最多 2 轮迭代收敛；不收敛不抛错（交给采集期最终校验）
+    // 加载期：最多 2 轮迭代收敛；写入无响应即恢复锚定并中止（不抛错，交给采集期最终校验）
     for (let round = 0; round < 2 && Math.abs(iw - cssWidth) > 2; round++) {
+      const before = iw
       await applyFix()
+      if (Math.abs(iw - before) < 1) {
+        restoreAnchor()
+        break
+      }
     }
     return zoom
   } finally {
     release()
   }
+}
+
+/** 采集 boost 切换等待：React 提交元素尺寸 → setZoomFactor → guest 重排/重光栅化的链路
+ * 全异步，轮询直至 innerWidth 与 zoom 同时达到期望值（= 切换完成、布局收敛），收敛后补发
+ * resize（过渡态可能给自适应脚本发过中间宽度事件，见 RESIZE_DISPATCH_SCRIPT）并等合成器
+ * 呈现新帧。超时（约 4s）不抛错返回 false：后续 ensureGuestLayoutWidth 校正与 captureFresh
+ * 新鲜帧探针兜底 */
+async function waitGuestSettled(
+  webview: Electron.WebviewTag,
+  targetWidth: number,
+  targetZoom: number
+): Promise<boolean> {
+  let converged = false
+  for (let i = 0; i < 80; i++) {
+    let iw = -1
+    let zoom = -1
+    try {
+      iw = Number(await execJs(webview, 'window.innerWidth'))
+      zoom = webview.getZoomFactor()
+    } catch {
+      // 导航中 executeJavaScript 可能失败：稍后重试
+    }
+    if (Math.abs(iw - targetWidth) <= 2 && Math.abs(zoom - targetZoom) < 1e-6) {
+      converged = true
+      break
+    }
+    await wait(50)
+  }
+  if (!converged) {
+    console.warn(`[DevBrowser] boost 收敛超时：innerWidth 目标=${targetWidth} zoom 目标=${targetZoom}`)
+    return false
+  }
+  await execJs(webview, RESIZE_DISPATCH_SCRIPT).catch(() => undefined)
+  await wait(150)
+  await execJs(webview, COMPOSITOR_SETTLE_SCRIPT).catch(() => undefined)
+  return true
 }
 
 /** 截图期粘性/悬浮/平滑滚动抑制：fixed 转 absolute 钉在其 suppress 时刻的文档位置、
@@ -302,7 +418,9 @@ const SETTLE_WAIT_SCRIPT = `(async () => {
       new Promise((r) => { try { img.decode().catch(() => {}).then(() => r(null)) } catch (e) { r(null) } }))
   )
   try { await Promise.race([decodeAll, done(1500)]) } catch (e) {}
-  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(null))))
+  // 冻结期间页面 requestAnimationFrame 被吞（见 SCROLL_FREEZE_ARM），走 __tjNativeRAF
+  const raf = window.__tjNativeRAF || requestAnimationFrame
+  await new Promise((r) => raf(() => raf(() => r(null))))
   await done(800)
   return true
 })()`
@@ -310,17 +428,112 @@ const SETTLE_WAIT_SCRIPT = `(async () => {
 /** 内容实际高度探测（html/body scrollHeight 取大） */
 const SH_PROBE = 'Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0)'
 
-/** 滚动到位校验：CSS/JS 平滑滚动、滚动锚定会让 scrollTo 后 scrollY 偏离目标——
- * 截图截在动画/偏移中途 → 拼接接缝内容漂移重复（ant.design 台架与用户环境均实证）。
- * 轮询 scrollTo 直至连续两次读数一致（稳定）或已等于目标（最多 12 次 × 120ms），返回最终落点 */
+/** 滚动落位（配合滚动冻结，见 SCROLL_FREEZE_ARM）：CSS/JS 平滑滚动、滚动锚定会让 scrollTo
+ * 后 scrollY 偏离目标——截图截在动画/偏移中途 → 拼接接缝内容漂移重复（ant.design 台架与
+ * 用户环境均实证）。轮询滚动直至连续两次读数一致（稳定）或已等于目标（最多 12 次 ×
+ * 120ms），返回最终落点。冻结激活时走原生 scrollTo（库的写入已被拦截，我们独占滚动权） */
 const scrollLandedScript = (target: number): string =>
-  `(async()=>{let yy=0,prev=NaN;for(let i=0;i<12;i++){window.scrollTo(0,${target});await new Promise(r=>setTimeout(r,120));yy=window.scrollY||0;if(Math.abs(yy-${target})<=1||yy===prev)break;prev=yy}return yy})()`
+  `(async()=>{window.__tjScrollLockY=${target};let yy=0,prev=NaN;for(let i=0;i<12;i++){(window.__tjScrollTo||((x,y)=>window.scrollTo(x,y)))(0,${target});await new Promise(r=>setTimeout(r,120));yy=window.scrollY||0;if(Math.abs(yy-${target})<=1||yy===prev)break;prev=yy}return yy})()`
 
 /** 合成器沉降等待：主线程 scrollY 已落位 ≠ 合成器表面已呈现新帧——大距离瞬时跳变后
  * 立即 capturePage 会拿到跳变前旧帧（台架实证：滚回顶部后首片捕到页尾 footer 放到页顶）。
- * 双 RAF 确保渲染器完成新帧布局绘制，再等 150ms 供合成器呈现 */
+ * 双 RAF 确保渲染器完成新帧布局绘制，再等 150ms 供合成器呈现。冻结期间页面 rAF 被吞
+ * （见 SCROLL_FREEZE_ARM），必须走 __tjNativeRAF */
 const COMPOSITOR_SETTLE_SCRIPT =
-  '(async()=>{await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(r,150))))})()'
+  '(async()=>{const raf=window.__tjNativeRAF||requestAnimationFrame;await new Promise(r=>raf(()=>raf(()=>setTimeout(r,150))))})()'
+
+/** 滚动劫持冻结（Lenis/Locomotive 等平滑滚动库）：此类库加载时替换 window.scrollTo 等入口，
+ *  并用 rAF 每帧把 scrollY 强制写回自己的内部动画值（deepseek.com 实证：无滚轮输入时恒 0；
+ *  且 arm 时缓存 window.scrollTo 已是该库的污染版本，第一版拦截因此失效）。
+ *  冻结 v3 三保险：
+ *  1) rAF 断供：吞掉页面 requestAnimationFrame——库的滚动循环下一帧起无帧可用自然死亡，
+ *    我们用保存的原生 rAF 跑修正锁（合成器渲染不依赖页面 rAF，截图不受影响）；
+ *  2) 干净原生：新建隐藏 iframe 取原始 realm 的 scrollTo / Element.prototype.scrollTop
+ *    setter（页面可能连原型都已污染），修正锁与 __tjScrollTo 全部走干净原生；
+ *  3) API 层拦截：window.scrollTo/scroll/scrollBy、Element.prototype 同名方法、
+ *    scrollingElement.scrollTop 实例 setter 置空，html scroll-behavior 强制 auto。
+ *  采集脚本经 __tjScrollTo 滚动 + 设 __tjScrollLockY 锁定目标；注入脚本里的 rAF 一律用
+ *  __tjNativeRAF（页面 rAF 已被吞）。释放时恢复全部 API/描述符、移除 iframe、归零滚动。
+ *  异常路径由 runCapture finally 保证释放 */
+const SCROLL_FREEZE_ARM = `(() => {
+  const w = window
+  if (w.__tjScrollFreeze) return 'already'
+  const d = document
+  const isNative = (f) => typeof f === 'function' && String(f).includes('[native code]')
+  // 干净 realm：页面加载早期可能已污染实例与原型，原生 API 从新 iframe 取
+  let iframe = null
+  try {
+    iframe = d.createElement('iframe')
+    iframe.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;border:0;visibility:hidden;pointer-events:none'
+    ;(d.body || d.documentElement).appendChild(iframe)
+  } catch { /* iframe 不可用时退回本 realm 原型 */ }
+  const cw = iframe && iframe.contentWindow
+  const protoScrollTo = Object.getOwnPropertyDescriptor(Window.prototype, 'scrollTo')?.value
+  const scrollToFn = isNative(protoScrollTo) ? protoScrollTo : (cw && isNative(cw.scrollTo) ? cw.scrollTo : w.scrollTo)
+  const seDesc = (cw ? Object.getOwnPropertyDescriptor(cw.Element.prototype, 'scrollTop') : null)
+    || Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop')
+  const se = d.scrollingElement || d.documentElement
+  const nativeWinScrollTo = (x, y) => { scrollToFn.call(w, x, y) }
+  const nativeSetScrollTop = (y) => { if (seDesc && seDesc.set) seDesc.set.call(se, y); else nativeWinScrollTo(0, y) }
+  const saved = {
+    htmlBehavior: d.documentElement.style.scrollBehavior,
+    winScrollTo: w.scrollTo, winScroll: w.scroll, winScrollBy: w.scrollBy, winRAF: w.requestAnimationFrame,
+    elScrollTo: Element.prototype.scrollTo, elScroll: Element.prototype.scroll, elScrollBy: Element.prototype.scrollBy
+  }
+  d.documentElement.style.scrollBehavior = 'auto'
+  w.scrollTo = function () {}
+  w.scroll = function () {}
+  w.scrollBy = function () {}
+  try { Element.prototype.scrollTo = function () {}; Element.prototype.scroll = function () {}; Element.prototype.scrollBy = function () {} } catch { /* 原型只读时跳过 */ }
+  try {
+    const dd = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop')
+    if (dd && dd.set && dd.get) Object.defineProperty(se, 'scrollTop', { ...dd, set () {} })
+  } catch { /* scrollingElement 非常规原型时跳过 */ }
+  try { w.requestAnimationFrame = function () { return 0 } } catch { /* rAF 不可替换时跳过 */ }
+  w.__tjNativeRAF = saved.winRAF.bind(w)
+  w.__tjScrollTo = (x, y) => { nativeWinScrollTo(x, y) }
+  w.__tjSetScrollTop = nativeSetScrollTop
+  w.__tjScrollLockY = null
+  const enforcer = () => {
+    if (w.__tjScrollStop) return
+    const lock = w.__tjScrollLockY
+    if (lock !== null && lock !== undefined && w.scrollY !== lock) { try { nativeSetScrollTop(lock) } catch { try { nativeWinScrollTo(0, lock) } catch {} } }
+    saved.winRAF.call(w, enforcer)
+  }
+  saved.winRAF.call(w, enforcer)
+  w.__tjScrollFreeze = saved
+  w.__tjScrollFreezeIFrame = iframe
+  return 'armed'
+})()`
+
+const SCROLL_FREEZE_RELEASE = `(() => {
+  const w = window
+  const s = w.__tjScrollFreeze
+  if (!s) return 'none'
+  w.__tjScrollStop = true
+  w.__tjScrollLockY = null
+  try { document.documentElement.style.scrollBehavior = s.htmlBehavior } catch {}
+  try { w.scrollTo = s.winScrollTo; w.scroll = s.winScroll; w.scrollBy = s.winScrollBy; w.requestAnimationFrame = s.winRAF } catch {}
+  try { Element.prototype.scrollTo = s.elScrollTo; Element.prototype.scroll = s.elScroll; Element.prototype.scrollBy = s.elScrollBy } catch {}
+  try {
+    const dd = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop')
+    const se = document.scrollingElement || document.documentElement
+    if (dd) Object.defineProperty(se, 'scrollTop', dd)
+  } catch {}
+  try {
+    const f = w.__tjScrollFreezeIFrame
+    if (f && f.parentNode) f.parentNode.removeChild(f)
+  } catch {}
+  try { s.winScrollTo.call(w, 0, 0) } catch {}
+  delete w.__tjNativeRAF
+  delete w.__tjScrollTo
+  delete w.__tjSetScrollTop
+  delete w.__tjScrollLockY
+  delete w.__tjScrollFreezeIFrame
+  delete w.__tjScrollStop
+  delete w.__tjScrollFreeze
+  return 'released'
+})()`
 
 /** 合成器活性探针标记：3×3px 半透明黑点钉在视口左上角（fixed 不占布局、z-index 最大、
  * pointer-events:none 不影响页面交互）。注入/移除各截一帧做位图差分——标记变化必然产生
@@ -353,6 +566,7 @@ async function captureFresh(
   maxRounds = 6
 ): Promise<Electron.NativeImage> {
   for (let round = 1; round <= maxRounds; round++) {
+    console.log(`[DevBrowser][CAP] captureFresh r${round}/${maxRounds} rect=${rect.width}x${rect.height}`)
     await execJs(webview, SHOT_MARK_ON_SCRIPT)
     await execJs(webview, COMPOSITOR_SETTLE_SCRIPT)
     const withMark = await webview.capturePage(rect)
@@ -366,6 +580,7 @@ async function captureFresh(
     const a = withMark.toDataURL()
     const b = withoutMark.toDataURL()
     const fresh = a !== b
+    console.log(`[DevBrowser][CAP] captureFresh r${round} lenA=${a.length} lenB=${b.length} fresh=${fresh}`)
     if (fresh) return withoutMark
     // 合成器惰性：等待后重试（重页面光栅化排满时合成器需要更长时间唤醒）
     if (round < maxRounds) await wait(300)
@@ -414,11 +629,21 @@ async function captureTallPage(
   captureHeight: number,
   dpr: number,
   viewportHeight: number,
-  displayScale: number
+  displayScale: number,
+  onProgress?: (done: number, total: number) => void,
+  /** 校正失败时恢复的基准 zoom：采集 boost 期传 1（元素=视口原生尺寸、zoom=1），
+   *  缺省回退槽位缩放（max(displayScale, MIN_GUEST_ZOOM)） */
+  zoomAnchor?: number
 ): Promise<{ dataUrl: string; scrollHeight: number }> {
   // guest 布局自校正（见 ensureGuestLayoutWidth）：未校正时漂移环境下页面按更宽视口
   // 重排，截图内容相对设计稿整体缩小；生效 zoom 同时决定采集像素密度
-  const effZoom = await ensureGuestLayoutWidth(webview, cssWidth)
+  const effZoom = await ensureGuestLayoutWidth(
+    webview,
+    cssWidth,
+    false,
+    zoomAnchor ?? Math.max(displayScale, MIN_GUEST_ZOOM)
+  )
+  console.log(`[DevBrowser][CAP] tall 开始 cssW=${cssWidth} captureH=${captureHeight} dpr=${dpr} vpH=${viewportHeight} scale=${displayScale} zoom=${effZoom}`)
   // 捕获总高：输出 canvas 高度（设计基准高或实测内容高），恒为正
   const total = Math.max(1, Math.floor(captureHeight))
   // 单片高度先按声明视口取初值，预热后按内容覆盖高校正
@@ -429,16 +654,33 @@ async function captureTallPage(
   try {
     // 动画瞬时化：CSS 动画/过渡时长归零，预热滚动触发的入场动画立即呈现终态
     await execJs(webview, MOTION_OFF_SCRIPT)
-    // 1. 预热滚动：逐屏滚到底触发懒加载；滚过当前底部且高度连续两屏不变 → 展开完毕
+    // 1. 预热滚动：逐屏滚到底触发懒加载。收敛判据不能只看 scrollHeight 短窗不变——
+    //    懒加载区块常由慢速 XHR/fetch 水合驱动（首屏渲染矮，数百 ms~数秒后才撑高），
+    //    旧判据（100ms×连续两次不变）在深色 SPA 上会提前收敛 → 截图页尾空白，
+    //    live 页随后水合撑高 → 拾取坐标与截图错位（deepseek 页脚实证）。
+    //    现改为每 400ms 采样「内容高 + 在途资源数」，高度稳定且无在途请求才认定展开完毕；
+    //    长连接站点（在途永不清零）以高度连续稳定 ~4s 兜底收敛
     let prev = -1
+    let stable = 0
     let y = 0
     const step = Math.max(300, Math.floor(vh * 0.8))
-    for (let guard = 0; guard < 80; guard++) {
-      await execJs(webview, `window.scrollTo(0, ${y}); true`)
-      await wait(100)
-      const sh = Math.floor(Number(await execJs(webview, SH_PROBE)))
-      if (y >= sh && sh === prev) break
+    const HYDRATION_PROBE = `(() => {
+      const sh = Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0)
+      let inflight = 0
+      try { inflight = performance.getEntriesByType('resource').filter(function (r) { return !r.responseEnd }).length } catch (e) {}
+      return sh + '|' + inflight
+    })()`
+    for (let guard = 0; guard < 120; guard++) {
+      // 冻结激活期间走原生 scrollTo 并声明锁定目标（库的写入会被 rAF 锁拉回）
+      await execJs(webview, `(window.__tjScrollLockY=${y}, (window.__tjScrollTo||((x,y)=>window.scrollTo(x,y)))(0, ${y}), true)`)
+      await wait(400)
+      const parts = String(await execJs(webview, HYDRATION_PROBE)).split('|')
+      const sh = Math.floor(Number(parts[0]) || 0)
+      const inflight = Number(parts[1]) || 0
+      if (sh !== prev || y < sh) stable = 0
+      else stable++
       prev = sh
+      if ((stable >= 3 && inflight === 0) || stable >= 10) break
       y += step
     }
     // 采集沉降：字体/图片解码与渲染帧就绪后再继续（动画/图片加载可能继续撑高页面，
@@ -449,6 +691,7 @@ async function captureTallPage(
     // 内容覆盖高：捕获区内实际有内容的部分（捕获区 > 内容时超出段按背景填充）
     let contentCover = Math.min(total, contentSh)
     vh = Math.max(1, Math.floor(Math.min(contentCover, viewportHeight > 0 ? viewportHeight : contentCover)))
+    console.log(`[DevBrowser][CAP] tall 预热完成 contentSh=${contentSh} cover=${contentCover} vh=${vh}`)
 
     // 首片落位硬校验：滚回顶部必须真正到位（重试 3 轮），且截图时刻 scrollY 仍为 0——
     // 否则首片会把页尾/中段内容放到页顶，后续全部错位
@@ -469,6 +712,7 @@ async function captureTallPage(
     const pxScale = probeImg.naturalWidth > 0 ? probeImg.naturalWidth / cssWidth : 0
     const realVh = pxScale > 0 ? Math.floor(probeImg.naturalHeight / pxScale) : 0
     if (realVh > 0 && realVh < vh) vh = Math.max(1, realVh)
+    console.log(`[DevBrowser][CAP] tall 首片完成 pxScale=${pxScale} realVh=${realVh} vh=${vh} len=${probeUrl.length}`)
 
     const slices: { url: string; cssHeight: number; startCss: number }[] = [
       { url: probeUrl, cssHeight: Math.min(vh, contentCover), startCss: 0 }
@@ -510,6 +754,8 @@ async function captureTallPage(
       }
       slices.push({ url, cssHeight: h, startCss })
       offset += h
+      // 拼接进度上报：总片数按当前内容覆盖高估算（懒加载可能继续撑高 → total 随之增大）
+      onProgress?.(slices.length, Math.max(slices.length, Math.ceil(contentCover / vh)))
       // 每片后重测内容高（懒加载可能在截图过程中继续展开），钳底判定与覆盖范围随之更新
       const shNow = Math.floor(Number(await execJs(webview, SH_PROBE)))
       if (shNow > contentSh) {
@@ -518,6 +764,13 @@ async function captureTallPage(
       }
     }
 
+    // 终检：切片期间页面仍在水合撑高、且超出已捕获覆盖高 → 本轮截图页尾已缺失，
+    // 显式告警（调用方可据此提示重新采集；静默产错图会让标注与截图错位更难排查）
+    const shEnd = Math.floor(Number(await execJs(webview, SH_PROBE)))
+    if (shEnd > contentCover + 4) {
+      console.warn(`[DevBrowser][CAP] tall 切片期间内容继续撑高：终测 ${shEnd} > 覆盖 ${contentCover}，页尾缺失，建议重新采集`)
+    }
+    console.log(`[DevBrowser][CAP] tall 切片完成 slices=${slices.length}`)
     // 还原粘性/悬浮抑制（DOM 采集在还原后的原始视口下进行，坐标与截图严格同帧）
     await execJs(webview, STICKY_RESTORE_SCRIPT)
     // 滚回顶部
@@ -570,6 +823,7 @@ async function captureTallPage(
     }
     // 返回 scrollHeight = 捕获总高（= 归一化分母），标注与截图基准恒一致
     const out = canvas.toDataURL('image/png')
+    console.log(`[DevBrowser][CAP] tall 拼接输出 ${canvas.width}x${canvas.height} len=${out.length}`)
     return { dataUrl: out, scrollHeight: total }
   } finally {
     // 抑制未还原（中途抛错）时兜底还原；页面已跳转时脚本为空操作
@@ -588,7 +842,7 @@ async function captureTallPage(
  * 且 attach 完成前调用 loadURL 会触发同步 IPC 死锁（白屏卡死），必须等 did-attach。
  */
 const DevBrowser = forwardRef<DevBrowserHandle, DevBrowserProps>(function DevBrowser(
-  { url, viewport, displayScale, onFail, onLoadingChange, hideBar, hideScrollbar, beforeLoad, onNavigated, interactive = false },
+  { url, viewport, displayScale, alignStart = false, onFail, onLoadingChange, hideBar, hideScrollbar, beforeLoad, onNavigated, interactive = false, suspendPreview = false },
   ref
 ) {
   const { t } = useTranslation('devBrowser')
@@ -637,11 +891,27 @@ const DevBrowser = forwardRef<DevBrowserHandle, DevBrowserProps>(function DevBro
     pickingRef.current = false
   }, [])
 
-  /** guest 内容缩放 = 显示缩放：webview 元素已按视觉尺寸摆放（无 transform），guest 布局宽
-   * = 元素宽 / zoom 恒等于设计视口宽；仅缩放渲染密度，不改变布局与 DOM 坐标 */
+  /** 采集期分辨率提升（去模糊）开关：开启时 webview 元素临时撑到视口原生尺寸且 zoom=1，
+   *  capturePage 返回原生分辨率帧（平时物理宽仅 视口×guestZoom×dpr，输出放大回设计宽时
+   *  重采样发虚）。宽度恒等（innerWidth = 元素宽/zoom = 视口宽）；高度以窗口内容区为上限
+   *  （boostElH：capturePage 表面以宿主窗口为限，且拼接需要滚动余量），布局与 DOM 坐标
+   *  零影响，仅光栅化密度提升。ref 供事件回调内的 applyZoom 读最新值 */
+  const [captureBoost, setCaptureBoost] = useState(false)
+  const captureBoostRef = useRef(false)
+  const setBoost = (v: boolean): void => {
+    captureBoostRef.current = v
+    setCaptureBoost(v)
+  }
+
+  /** guest 内容缩放：平时 = 显示缩放（webview 元素已按视觉尺寸摆放、无 transform，guest
+   *  布局宽 = 元素宽 / zoom 恒等于设计视口宽，仅缩放渲染密度，不改变布局与 DOM 坐标）；
+   *  采集 boost 期 = 1（元素=视口原生尺寸） */
   const applyZoom = (wv: Electron.WebviewTag): void => {
     try {
-      wv.setZoomFactor(displayScaleRef.current)
+      // displayScale 低于 Chromium zoom 下限（0.25）时写入会被钳到下限：guest 布局宽
+      // 变窄、页面按窄视口重排 → 采集失配。元素尺寸已按下限取值（见 JSX guestZoom），
+      // zoom 同步取下限保证 元素宽 / zoom = 设计视口宽 恒成立
+      wv.setZoomFactor(captureBoostRef.current ? 1 : Math.max(displayScaleRef.current, MIN_GUEST_ZOOM))
     } catch {
       // attach 前调用会抛错：忽略，did-attach 后会再应用
     }
@@ -655,7 +925,45 @@ const DevBrowser = forwardRef<DevBrowserHandle, DevBrowserProps>(function DevBro
     const wv = webviewRef.current
     if (ready && wv) applyZoom(wv)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [displayScale, ready])
+  }, [displayScale, ready, captureBoost])
+
+  /** 缩略镜像：displayScale 低于 zoom 下限（槽位 < 视口×0.25）时 webview 元素大于舞台被
+   *  overflow 裁切，预览偏大且右/底缺失（与左侧设计稿槽位视觉不一致）。镜像层展示：
+   *  webview 几何/zoom 完全不动（采集坐标系零影响），定时 capturePage 取全视口帧按舞台
+   *  尺寸重排 —— 预览与设计稿槽位同宽同比例；拼接采集进行中暂停刷新（suspendPreview，
+   *  采集热路径零并发 capturePage）。interactive 浏览模式保持实时 webview，不启用镜像 */
+  const [mirrorSrc, setMirrorSrc] = useState('')
+  /** 采集幕布：boost 前抓一帧常规拟合视图，采集期间盖住舞台——boost 元素回到 1:1 原生
+   *  尺寸会溢出舞台形成「放大裁切」观感（预览超出画板）。复用 .dev-browser-mirror 样式
+   *  （拟合覆盖），采集结束清除恢复实时 webview/镜像层 */
+  const [captureVeil, setCaptureVeil] = useState('')
+  const suspendPreviewRef = useRef(suspendPreview)
+  suspendPreviewRef.current = suspendPreview
+  const needMirror = !interactive && displayScale > 0 && displayScale < MIN_GUEST_ZOOM - 1e-6
+  useEffect(() => {
+    if (!needMirror || !ready) return
+    let alive = true
+    let timer = 0
+    const tick = async (): Promise<void> => {
+      if (!alive) return
+      if (!suspendPreviewRef.current) {
+        try {
+          const wv = webviewRef.current
+          const dataUrl = wv ? (await wv.capturePage()).toDataURL() : ''
+          // 加载/导航瞬间可能截到空白帧：过短内容丢弃，保留上一帧
+          if (alive && dataUrl.length > 2000) setMirrorSrc(dataUrl)
+        } catch {
+          // attach 中/导航中 capturePage 可能抛错：保留上一帧，下个周期重试
+        }
+      }
+      if (alive) timer = window.setTimeout(() => void tick(), MIRROR_INTERVAL)
+    }
+    timer = window.setTimeout(() => void tick(), MIRROR_FIRST_DELAY)
+    return () => {
+      alive = false
+      window.clearTimeout(timer)
+    }
+  }, [needMirror, ready])
 
   const setLoadingState = (v: boolean): void => {
     setLoading(v)
@@ -751,7 +1059,12 @@ const DevBrowser = forwardRef<DevBrowserHandle, DevBrowserProps>(function DevBro
         // 加载期 guest 布局校正（E1 环境防御）：把 zoom 收敛放在页面刚加载阶段完成。
         // 若拖到点击捕捉时才校正，setZoomFactor 会让内容视觉尺寸连跳两次（「放大一下」），
         // 重排叠加滚顶/预热滚动被感知为「页面重新刷新」，中途 reload 还会导致切片白屏
-        void ensureGuestLayoutWidth(wv, viewportRef.current.width, true).catch(() => undefined)
+        void ensureGuestLayoutWidth(
+          wv,
+          viewportRef.current.width,
+          true,
+          Math.max(displayScaleRef.current, MIN_GUEST_ZOOM)
+        ).catch(() => undefined)
       }
       // 隐藏页面滚动条滑块（每次导航后需重新注入；页面仍可滚动）
       if (hideScrollbar) {
@@ -819,9 +1132,11 @@ const DevBrowser = forwardRef<DevBrowserHandle, DevBrowserProps>(function DevBro
       }
     }
     const handleNavigateInPage = (): void => {
-      if (!interactiveRef.current) return
       try {
-        setCurrentUrl(wv.getURL() || '')
+        const url = wv.getURL() || ''
+        setCurrentUrl(url)
+        // SPA 前端路由跳转（如站点跳转登录页）同样要过宿主的登录页检测
+        onNavigatedRef.current?.(url)
       } catch {
         // 未挂载：忽略
       }
@@ -892,13 +1207,13 @@ const DevBrowser = forwardRef<DevBrowserHandle, DevBrowserProps>(function DevBro
       if (!wv || !normalized) return
       void doLoad(wv, normalized)
     },
-    startPick: async () => {
+    startPick: async (expectedWidth = 0) => {
       const wv = webviewRef.current
       if (!wv) throw new Error(t('browserNotCreated'))
       if (pickingRef.current) throw new Error(t('pickBusy'))
       pickingRef.current = true
       try {
-        const injectRes = await execJs(wv, getPickerInjectScript())
+        const injectRes = await execJs(wv, getPickerInjectScript(expectedWidth))
         if (injectRes === 'busy') throw new Error(t('pickBusy'))
         let startUrl = ''
         try {
@@ -934,9 +1249,32 @@ const DevBrowser = forwardRef<DevBrowserHandle, DevBrowserProps>(function DevBro
     cancelPick: () => {
       pickingRef.current = false
     },
-    runCapture: async (fullPage: boolean, designHeight?: number): Promise<CaptureResult> => {
+    recalibrate: async () => {
+      const wv = webviewRef.current
+      if (!wv || !(viewport.width > 0)) return false
+      await ensureGuestLayoutWidth(wv, viewport.width, true)
+      // allowFix 模式不收敛也不抛错：以 guest 实测 innerWidth 与视口宽比对判定收敛
+      const w = Number(await execJs(wv, 'window.innerWidth').catch(() => 0))
+      return Math.abs(w - viewport.width) <= 2
+    },
+    captureFrame: async () => {
+      const wv = webviewRef.current
+      if (!wv) return null
+      try {
+        const img = await wv.capturePage()
+        return img ? img.toDataURL() : null
+      } catch {
+        return null
+      }
+    },
+    runCapture: async (
+      fullPage: boolean,
+      designHeight?: number,
+      onProgress?: (done: number, total: number) => void
+    ): Promise<CaptureResult> => {
       const webview = webviewRef.current
       if (!webview) throw new Error(t('browserNotCreated'))
+      console.log(`[DevBrowser][CAP] runCapture 入口 fullPage=${fullPage} designHeight=${designHeight} vp=${viewport.width}x${viewport.height} ready=${ready}`)
       // 页面可能仍在加载：等待 dom-ready；事件未触发时用 isLoading 轮询兜底
       if (!ready) {
         await new Promise<void>((resolve, reject) => {
@@ -973,11 +1311,15 @@ const DevBrowser = forwardRef<DevBrowserHandle, DevBrowserProps>(function DevBro
       }
       // 0. 记录当前文档导航起点（performance.timeOrigin）：采集过程若 guest 发生
       //    reload/导航会更换文档，切片截图可能采到未渲染文档（白屏），截图完成后复查
+      console.log('[DevBrowser][CAP] runCapture 页面就绪')
+      // 0.5 冻结滚动劫持（Lenis 等 rAF 平滑滚动库每帧把 scrollY 写回内部值 → 拼接永远停在
+      //     首屏，deepseek.com 实证）：采集期间独占滚动权，finally 释放
+      await execJs(webview, SCROLL_FREEZE_ARM)
       const timeOriginBefore = await execJs(webview, 'performance.timeOrigin')
         .then((v) => Number(v))
         .catch(() => 0)
-      // 1. 滚动到顶部，保证坐标与截图一致
-      await execJs(webview, 'window.scrollTo(0, 0); true')
+      // 1. 滚动到顶部，保证坐标与截图一致（冻结已激活：锁定 0 + 原生 scrollTo）
+      await execJs(webview, '(window.__tjScrollLockY=0, (window.__tjScrollTo||((x,y)=>window.scrollTo(x,y)))(0, 0), true)')
       await wait(300)
       // 2. 获取文档实际高度（整页模式用）。
       //    拼接总高（= 归一化分母）按设计基准优先：传入 designHeight（Figma 画板/上传图
@@ -990,8 +1332,24 @@ const DevBrowser = forwardRef<DevBrowserHandle, DevBrowserProps>(function DevBro
           : contentSh && contentSh > viewport.height
             ? contentSh
             : 0
+      console.log(`[DevBrowser][CAP] runCapture contentSh=${contentSh} stitchTarget=${stitchTarget}`)
       // webview 保持原始视口（不拉伸）：避免 flex/grid/sticky 布局重排导致 DOM 坐标偏移
       try {
+        // 采集期分辨率提升（去模糊）：开启 boost（元素=视口原生尺寸、zoom=1）并等收敛后再
+        // 截图——平时 capturePage 物理宽仅 视口×guestZoom×dpr，拼接画布放大回设计宽时重采样
+        // 发虚；boost 后物理宽 = 视口×dpr 原生分辨率，拼接/视口帧 1:1 拷贝零插值。
+        // 收敛失败不中止（ensureGuestLayoutWidth 校正 + captureFresh 探针兜底）
+        // 采集幕布：boost 前元素仍在拟合尺寸，抓一帧常规视图盖住舞台（否则 boost 的 1:1
+        // 元素溢出舞台显示成放大裁切）。抓帧失败不中止（退回原始溢出显示）
+        try {
+          const veil = await webview.capturePage()
+          const veilUrl = veil ? veil.toDataURL() : ''
+          if (veilUrl.length > 1000) setCaptureVeil(veilUrl)
+        } catch {
+          setCaptureVeil('')
+        }
+        setBoost(true)
+        await waitGuestSettled(webview, viewport.width, 1)
         // 3. 截图（先截图后采 DOM）：CDP 整页单帧截图可能短暂触发视口重排，
         //    DOM 在截图完成、布局还原后的原始视口下采集，坐标与截图严格同帧
         let screenshotDataUrl: string
@@ -1003,20 +1361,23 @@ const DevBrowser = forwardRef<DevBrowserHandle, DevBrowserProps>(function DevBro
           // 旧视口 tile 平铺填充，页面越长越必现且与 dpr/dsf 无关（台架实证
           // debug-dev-shot-repeat.md 第 4 轮 V14a-V14c），单帧路径整体废弃；
           // 预热滚动 + 粘性抑制 + 滚动到位校验消除拼接类伪影，详见 captureTallPage 注释。
+          // 末参 zoomAnchor=1：boost 期元素=视口原生尺寸、zoom=1，校正锚定同值
           const stitched = await captureTallPage(
             webview,
             viewport.width,
             stitchTarget,
             dpr,
             viewport.height,
-            displayScale
+            displayScale,
+            onProgress,
+            1
           )
           screenshotDataUrl = stitched.dataUrl
           // captureTallPage 返回 scrollHeight = 捕获总高（设计基准优先）= 归一化分母
           resultViewport = { width: viewport.width, height: stitched.scrollHeight || stitchTarget }
         } else {
-          // 视口模式：单次截图（先做与整页模式一致的 guest 布局自校正）
-          await ensureGuestLayoutWidth(webview, viewport.width)
+          // 视口模式：单次截图（先做与整页模式一致的 guest 布局自校正；boost 期锚定 zoom=1）
+          await ensureGuestLayoutWidth(webview, viewport.width, false, 1)
           const image = await webview.capturePage()
           screenshotDataUrl = image.toDataURL()
           if (!screenshotDataUrl || screenshotDataUrl.length < 1000) {
@@ -1039,6 +1400,7 @@ const DevBrowser = forwardRef<DevBrowserHandle, DevBrowserProps>(function DevBro
           if (nowOrigin > 0 && nowOrigin !== timeOriginBefore) throw new Error(t('captureReloaded'))
         }
         // 4. DOM 采集（截图完成后在原始视口下采集，坐标 = getBoundingClientRect + scrollY = 文档坐标）
+        console.log('[DevBrowser][CAP] runCapture DOM 采集开始')
         const raw = (await execJs(webview, getDomCollectScript())) as string
         const parsed = JSON.parse(raw) as {
           ok: boolean
@@ -1048,6 +1410,7 @@ const DevBrowser = forwardRef<DevBrowserHandle, DevBrowserProps>(function DevBro
           skipped?: number
         }
         if (!parsed.ok || !parsed.root) throw new Error(parsed.message ?? t('domCollectFailed'))
+        console.log(`[DevBrowser][CAP] runCapture 完成 collected=${parsed.collected} skipped=${parsed.skipped}`)
         return {
           domRoot: parsed.root,
           screenshotDataUrl,
@@ -1056,6 +1419,14 @@ const DevBrowser = forwardRef<DevBrowserHandle, DevBrowserProps>(function DevBro
           skipped: parsed.skipped ?? 0
         }
       } finally {
+        // 滚动冻结释放（异常路径同样恢复）：先还权给页面滚动库，再恢复 boost 与滚动位置
+        await execJs(webview, SCROLL_FREEZE_RELEASE).catch(() => undefined)
+        // boost 还原（异常路径同样恢复）：zoom/元素尺寸回槽位缩放，等待收敛后再返回，
+        // 后续交互与镜像层回到 boost 前状态；收敛失败不抛错（applyZoom 效果兜底）
+        setBoost(false)
+        await waitGuestSettled(webview, viewport.width, Math.max(displayScaleRef.current, MIN_GUEST_ZOOM))
+        // 元素已回到拟合尺寸再撤幕布（顺序反了会短暂露出 1:1 溢出元素）
+        setCaptureVeil('')
         // 滚回顶部（captureTallPage 内部已滚动，保险起见）
         await execJs(webview, 'window.scrollTo(0, 0); true').catch(() => undefined)
       }
@@ -1063,6 +1434,17 @@ const DevBrowser = forwardRef<DevBrowserHandle, DevBrowserProps>(function DevBro
   }))
 
   const displayHeight = viewport.height * displayScale
+  /** guest 实际缩放：displayScale 低于 Chromium zoom 下限 0.25 时 setZoomFactor 会被钳到
+   *  0.25，元素宽/zoom < 设计视口宽 → 页面按窄视口重排（实测槽位 314px / 视口 1440 →
+   *  displayScale≈0.218，布局宽恒 1256、采集永远失配）。元素与 zoom 一律取
+   *  max(displayScale, 0.25)：guest 布局宽恒等于设计视口宽，预览右/下少量裁切仅影响观感 */
+  const guestZoom = Math.max(displayScale, MIN_GUEST_ZOOM)
+  /** boost 元素高度上限：capturePage 只能合成宿主窗口内容区——元素撑得再高，返回图也会被
+   *  钳到 窗口内容高×dpr（实测 3000 CSS 高元素任意 rect 均返回窗口高物理 px），超出部分
+   *  无表面。视口高超过窗口高时 boost 期按窗口高落元素：guest 视口恢复「可滚动」语义
+   *  （内容 > 视口才有滚动余量，整页拼接的滚动切片才能推进），平时元素高度不变、预览
+   *  与镜像层几何不受影响（采集期镜像层本就暂停刷新） */
+  const boostElH = Math.min(viewport.height, Math.max(320, Math.floor(window.innerHeight) - 2))
 
   return (
     <div className="dev-browser">
@@ -1078,14 +1460,16 @@ const DevBrowser = forwardRef<DevBrowserHandle, DevBrowserProps>(function DevBro
           </button>
         </div>
       )}
-      {/* 舞台与 webview 元素均按视觉尺寸摆放（不用 transform：Electron v33 嵌入器按元素
-          变换后 boundingRect 给 guest setBounds，transform: scale 会把 guest 视口缩成
-          视口宽×displayScale（如 1920→≈1617），采集被钳到该宽后再拉伸回画布 → 内容整体
-          放大且右/底裁失。改为 setZoomFactor(displayScale) 缩放 guest 内容：guest 布局宽
-          = 元素宽 / zoom = 设计视口宽不变，视觉缩小由 guest 渲染完成，采集宽=元素宽 */}
+      {/* 舞台按视觉尺寸（displayScale）摆放；webview 元素按 guestZoom（≥ Chromium zoom
+          下限 0.25）摆放：displayScale 低于下限时元素大于舞台，超出部分由容器
+          overflow:hidden 裁切（预览右/底少量裁切仅影响观感，采集坐标系不受影响）。
+          不用 transform：Electron v33 嵌入器按元素变换后 boundingRect 给 guest setBounds，
+          transform: scale 会把 guest 视口缩成视口宽×displayScale（如 1920→≈1617），采集
+          被钳到该宽后再拉伸回画布 → 内容整体放大且右/底裁失。setZoomFactor 缩放 guest
+          内容：guest 布局宽 = 元素宽 / zoom = 设计视口宽不变，采集宽=元素宽 */}
       <div
         className="dev-browser-stage"
-        style={{ width: viewport.width * displayScale, height: displayHeight }}
+        style={{ width: viewport.width * displayScale, height: displayHeight, margin: alignStart ? 0 : undefined }}
       >
         <webview
           ref={webviewRef}
@@ -1093,10 +1477,17 @@ const DevBrowser = forwardRef<DevBrowserHandle, DevBrowserProps>(function DevBro
           partition="persist:walkthrough"
           allowpopups={'true' as unknown as boolean}
           style={{
-            width: viewport.width * displayScale,
-            height: viewport.height * displayScale
+            // 采集 boost 期元素 = 视口原生尺寸（配 zoom=1 → capturePage 原生分辨率帧），
+            // 高度钳到宿主窗口内容区（boostElH，见其注释：超出窗口高的表面不存在，且
+            // 拼接需要滚动余量）；平时 = 视口×guestZoom。超出舞台部分由 overflow:hidden 裁切
+            width: viewport.width * (captureBoost ? 1 : guestZoom),
+            height: (captureBoost ? boostElH : viewport.height * guestZoom)
           }}
         />
+        {/* 缩略镜像层：盖在 webview 上方按舞台尺寸重排全视口帧，预览与设计稿槽位视觉一致（仅低缩放槽位） */}
+        {needMirror && mirrorSrc && <img className="dev-browser-mirror" src={mirrorSrc} alt="" draggable={false} />}
+        {/* 采集幕布：采集期间以 boost 前拟合帧盖住 1:1 溢出元素（样式复用 mirror 层） */}
+        {captureVeil && <img className="dev-browser-mirror" src={captureVeil} alt="" draggable={false} />}
         {!url && <div className="dev-browser-empty">{t('emptyUrlHint')}</div>}
         {error && (
           <div className="dev-browser-error">

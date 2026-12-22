@@ -12,6 +12,8 @@ export default {
   searchPlaceholder: 'Search projects',
   gridView: 'Grid View',
   listView: 'List View',
+  editProject: 'Edit Project',
+  deleteProject: 'Delete Project',
   emptyNoProjects: 'No projects yet. Click "+ New Project" to get started.',
   emptyNoMatch: 'No projects match your filters',
   platform_h5: 'Mobile',

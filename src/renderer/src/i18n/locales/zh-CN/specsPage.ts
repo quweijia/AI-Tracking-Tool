@@ -176,11 +176,11 @@ export default {
   bindAction: '绑定规范',
   changeSpec: '更换为本规范',
   unbind: '解绑',
-  // 端类型（侧边栏分组子项）
-  platform_h5: '移动端设计规范',
-  platform_pc: 'PC 端设计规范',
-  platform_dashboard: '可视化大屏设计规范',
-  platform_electron: 'Electron 端规范',
+  // 端类型（侧边栏分组子项）：只显示端名称，不加「设计规范」后缀
+  platform_h5: '移动端',
+  platform_pc: 'PC 端',
+  platform_dashboard: '可视化大屏',
+  platform_electron: 'Electron 端',
   // 规范弹窗（SpecModal）
   specCreateTitle: '新建规范',
   specEditTitle: '编辑规范',

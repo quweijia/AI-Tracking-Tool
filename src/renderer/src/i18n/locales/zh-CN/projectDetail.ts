@@ -8,6 +8,10 @@ export default {
   batchMode: '批量管理',
   newFolder: '新建文件夹',
   newPage: '新建页面',
+  platAll: '全部',
+  crossPlatMoveTitle: '跨端移动',
+  crossPlatMoveFolder: '「{{name}}」将从「{{from}}」迁移到「{{to}}」，其子内容将一并迁移到目标端。确定移动吗？',
+  crossPlatMovePage: '页面「{{name}}」将从「{{from}}」移动到「{{to}}」。确定移动吗？',
   artAlt: 'AI 插图',
   emptyState: '还没有内容，点击右上角「新建文件夹」或「新建页面」开始',
 }

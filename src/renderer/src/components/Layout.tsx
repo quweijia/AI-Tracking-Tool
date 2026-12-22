@@ -3,10 +3,11 @@ import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { useTranslation } from 'react-i18next'
 import { tr } from '../i18n'
-import { db, bySort, hasWalkTrash } from '../db'
+import { db, bySort, hasWalkTrash, platformList, setFolderPlatformCascade, type Platform } from '../db'
 import { productDb, hasProductTrash } from '../db/product'
 import { hasUndo, pushUndo, undoOnce } from '../dndUndo'
 import { GRID_DRAG_EVENT, type GridDragInfo } from '../gridDragBus'
+import { PlatformIcon } from './PlatformBadge'
 import { useSettingsStore, type SettingsTab } from '../stores/settings'
 import { useAiTasksStore, type AiTask } from '../stores/aiTasks'
 import { useAppIconStore, findAppIcon, type AppIconKey } from '../stores/appIcon'
@@ -15,13 +16,16 @@ import appIconUrl from '../assets/app-icon.png'
 import AiAssistant from './aiAssistant/AiAssistant'
 import appIconLightUrl from '../assets/app-icon-light.png'
 import { ToastViewport } from './Toast'
-import { ConfirmDialogHost } from './ConfirmDialog'
+import { ConfirmDialogHost, confirmDialog } from './ConfirmDialog'
 
 /** 侧边栏宽度拖拽（右缘手柄）：范围 180–420px，默认 200，持久化到 localStorage */
 const SIDEBAR_WIDTH_KEY = 'app-sidebar-width'
 const SIDEBAR_MIN_WIDTH = 180
 const SIDEBAR_MAX_WIDTH = 420
 const clampSidebarWidth = (w: number) => Math.round(Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, w)))
+
+/** 走查侧边栏端分组行 key（展开状态 / 放置高亮 / 拖拽父级共用） */
+const platGroupKey = (projId: string, plat: Platform) => `p:${projId}:${plat}`
 
 /** 禅道指派提醒消息载荷（与主进程 zentao-watch:state 一致） */
 interface ZentaoBellSnapshot {
@@ -706,6 +710,7 @@ async function reorderList(
 /** 侧边栏树状菜单：最近访问入口 + 项目列表（项目 → 文件夹与页面并列） */
 function SidebarTree() {
   const { t } = useTranslation('layout')
+  const { t: tPd } = useTranslation('projectDetail')
   const productMode = useProductModeStore((s) => s.enabled)
   const navMode: 'walk' | 'product' = productMode ? 'product' : 'walk'
   const location = useLocation()
@@ -735,6 +740,8 @@ function SidebarTree() {
   const [expandedProjects, setExpandedProjects] = useState<Set<string>>(new Set())
   /** 各文件夹节点的展开状态 */
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(new Set())
+  /** 走查端分组行的展开状态（key = platGroupKey，随项目+端维度记忆） */
+  const [expandedPlats, setExpandedPlats] = useState<Set<string>>(new Set())
   /** 拖拽中的节点 / 放置指示（before/after 蓝色插线；in = 网格卡片拖到节点上的整行高亮） */
   const [drag, setDrag] = useState<DragInfo | null>(null)
   const [dropHint, setDropHint] = useState<{ kind: DragInfo['kind']; id: string; pos: 'before' | 'after' | 'in' } | null>(null)
@@ -829,6 +836,36 @@ function SidebarTree() {
     if (routeFolderId) setExpandedFolders((prev) => new Set(prev).add(routeFolderId))
   }, [routeFolderId])
 
+  // 路由 ?p=<platform>（端视图）时自动展开对应端分组行
+  const routePlatParam = new URLSearchParams(location.search).get('p')
+  useEffect(() => {
+    if (routeProjectId && routePlatParam) {
+      setExpandedPlats((prev) => new Set(prev).add(platGroupKey(routeProjectId, routePlatParam as Platform)))
+    }
+  }, [routeProjectId, routePlatParam])
+
+  // 路由落在某文件夹/页面时，自动展开其所在端分组行（沿父链顶层文件夹取端；旧数据兜底项目第一端）
+  const routePlatGroupKey = useMemo(() => {
+    if (!routeProjectId) return null
+    const proj = projects.find((x) => x.id === routeProjectId)
+    const first = proj ? platformList(proj.platform)[0] : undefined
+    if (!first) return null
+    if (routeFolderParam) {
+      let cur = folders.find((f) => f.id === routeFolderParam)
+      const seen = new Set<string>()
+      while (cur?.parentId && !seen.has(cur.id)) {
+        seen.add(cur.id)
+        cur = folders.find((f) => f.id === cur!.parentId)
+      }
+      return platGroupKey(routeProjectId, cur?.platform ?? first)
+    }
+    if (routePage) return platGroupKey(routeProjectId, routePage.platform)
+    return null
+  }, [routeProjectId, routeFolderParam, routePage, projects, folders])
+  useEffect(() => {
+    if (routePlatGroupKey) setExpandedPlats((prev) => new Set(prev).add(routePlatGroupKey))
+  }, [routePlatGroupKey])
+
   // 产品模式：路由进入某标注集时自动展开其所属文件夹节点
   const prodRouteSetFolderId = prodSetId ? productSets.find((s) => s.id === prodSetId)?.folderId : undefined
   useEffect(() => {
@@ -879,6 +916,51 @@ function SidebarTree() {
     ;[...m.values()].forEach((arr) => arr.sort(bySort))
     return m
   }, [pages])
+
+  /** 走查：项目按端分组的树层（声明端在前，内容出现但未声明的端补后；空组过滤）。
+   *  项目未声明任何端时不入映射 → 侧边栏回退旧的平铺渲染 */
+  const walkPlatGroups = useMemo(() => {
+    // 递归统计子树内页面总数（含所有层级子文件夹），用于分组行数字（与文件夹卡片徽标同语义：只数页面）
+    const countTreePages = (folderIds: string[]): number => {
+      let n = 0
+      for (const id of folderIds) {
+        n += (pagesByFolder.get(id) ?? []).length
+        n += countTreePages((childFoldersByParent.get(id) ?? []).map((c) => c.id))
+      }
+      return n
+    }
+    const m = new Map<
+      string,
+      { platform: Platform; folders: typeof folders; pages: typeof pages; total: number }[]
+    >()
+    for (const p of sortedProjects) {
+      const declared = platformList(p.platform)
+      const first = declared[0]
+      if (!first) continue
+      const order = [...declared]
+      const pushPlat = (pl?: Platform) => {
+        if (pl && !order.includes(pl)) order.push(pl)
+      }
+      const rootFolders = rootFoldersByProject.get(p.id) ?? []
+      const rootPages = rootPagesByProject.get(p.id) ?? []
+      rootFolders.forEach((f) => pushPlat(f.platform ?? first))
+      rootPages.forEach((pg) => pushPlat(pg.platform))
+      const groups = order
+        .map((pl) => {
+          const platFolders = rootFolders.filter((f) => (f.platform ?? first) === pl)
+          const platPages = rootPages.filter((pg) => pg.platform === pl)
+          return {
+            platform: pl,
+            folders: platFolders,
+            pages: platPages,
+            total: platPages.length + countTreePages(platFolders.map((f) => f.id))
+          }
+        })
+        .filter((g) => g.folders.length > 0 || g.pages.length > 0)
+      if (groups.length > 0) m.set(p.id, groups)
+    }
+    return m
+  }, [sortedProjects, rootFoldersByProject, rootPagesByProject])
 
   /** 产品模式：排序后的项目（与走查侧同构，供目录树渲染） */
   const sortedProductProjects = useMemo(() => [...productProjects].sort(bySort), [productProjects])
@@ -944,7 +1026,8 @@ function SidebarTree() {
     f: TreeFolderLike,
     projId: string,
     siblings: TreeFolderLike[],
-    depth = 0
+    depth = 0,
+    parentKeyOverride?: string
   ) => {
     const isProduct = mode === 'product'
     const vOpen = expandedFolders.has(f.id)
@@ -955,7 +1038,8 @@ function SidebarTree() {
       ? (prodChildFoldersByParent.get(f.id) ?? [])
       : (childFoldersByParent.get(f.id) ?? [])
     // 拖拽层级约定：根级文件夹挂在项目下互拖，子级文件夹在同一父级内互拖
-    const parentKey = f.parentId ?? projId
+    // （走查树挂端分组下时 parentKey 覆盖为「项目|端」，仅在端分组内互拖排序）
+    const parentKey = parentKeyOverride ?? f.parentId ?? projId
     const foldActive = isProduct
       ? prodFolderParam === f.id && prodProjectId === projId
       : routeFolderParam === f.id && routeProjectId === projId
@@ -969,11 +1053,27 @@ function SidebarTree() {
           onDragEnd={handleDragEnd}
           onDragOver={(e) => {
             if (gridDrag) return handleGridDragOver('folder', projId, f.id)(e)
+            // 树内拖文件夹到文件夹行 = 移入该文件夹（跨父级）；否则为同父内排序
+            if (drag && treeCanMoveInto(mode, drag, f.id)) {
+              e.preventDefault()
+              e.dataTransfer.dropEffect = 'move'
+              setDropHint((prev) => (prev?.kind === 'folder' && prev.id === f.id && prev.pos === 'in' ? prev : { kind: 'folder', id: f.id, pos: 'in' }))
+              return
+            }
             handleDragOver('folder', parentKey, f.id)(e)
           }}
           onDragLeave={handleDragLeave(f.id)}
           onDrop={(e) => {
             if (gridDrag) return handleGridDrop(projId, f.id)(e)
+            if (drag && treeCanMoveInto(mode, drag, f.id)) {
+              e.preventDefault()
+              const d = drag
+              setDrag(null)
+              setDropHint(null)
+              if (d.kind === 'folder') void moveTreeFolderInto(mode, d.id, f.id)
+              else void moveTreePageInto(mode, d.id, f.id)
+              return
+            }
             handleDrop(mode, 'folder', parentKey, f.id, siblings)(e)
           }}
         >
@@ -1089,6 +1189,83 @@ function SidebarTree() {
     )
   }
 
+  // ===== 树内文件夹拖入另一个文件夹（跨父级移动，区别于同父内排序） =====
+
+  /** 树内节点能否移入目标文件夹：文件夹 = 非自身且非其子孙；页面/标注集 = 当前不在该文件夹层 */
+  const treeCanMoveInto = (mode: 'walk' | 'product', info: DragInfo, targetFolderId: string) => {
+    if (info.kind === 'folder') return info.id !== targetFolderId && !folderIsDescendantOf(mode, info.id, targetFolderId)
+    if (info.kind === 'page') return info.parentId !== targetFolderId
+    return false
+  }
+
+  const platLabel = (p: Platform) => tPd(`platformBadge:platform_${p}`)
+  /** walk 模式文件夹端归属：未显式声明端时取项目首个声明端 */
+  const walkFolderPlat = (f: { platform?: unknown; projectId: string }): Platform | undefined => {
+    const proj = projects.find((x) => x.id === f.projectId)
+    return (f.platform ?? (proj ? platformList(proj.platform)[0] : undefined)) as Platform | undefined
+  }
+
+  /** 树内文件夹移入目标文件夹：置于该层末尾（Cmd+Z 可撤回）；落入另一端的文件夹需二次确认，子树随顶层端级联迁移 */
+  const moveTreeFolderInto = async (mode: 'walk' | 'product', folderId: string, targetFolderId: string) => {
+    let crossPlat: Platform | undefined
+    if (mode === 'walk') {
+      const f = folders.find((x) => x.id === folderId)
+      const tf = folders.find((x) => x.id === targetFolderId)
+      const from = f && tf ? walkFolderPlat(f) : undefined
+      const to = tf ? walkFolderPlat(tf) : undefined
+      if (f && from && to && from !== to) {
+        const choice = await confirmDialog({
+          title: tPd('crossPlatMoveTitle'),
+          message: tPd('crossPlatMoveFolder', { name: f.name, from: platLabel(from), to: platLabel(to) })
+        })
+        if (choice !== 'ok') return
+        crossPlat = to
+      }
+    }
+    await pushUndo(mode)
+    const folderTable = mode === 'product' ? productDb.folders : db.folders
+    const all = mode === 'product' ? productFolders : folders
+    const maxSort = all.filter((x) => x.parentId === targetFolderId).reduce((m, x) => Math.max(m, x.sortNo ?? 0), 0)
+    await folderTable.update(folderId, { parentId: targetFolderId, sortNo: maxSort + 10 })
+    if (crossPlat) await setFolderPlatformCascade(folderId, crossPlat)
+  }
+
+  /** 树内页面/标注集移入目标文件夹：置于该层末尾（Cmd+Z 可撤回）；walk 模式落入另一端文件夹需二次确认，页面端随新父级迁移 */
+  const moveTreePageInto = async (mode: 'walk' | 'product', pageId: string, targetFolderId: string) => {
+    // 已在目标层直接跳过，不弹确认
+    if (mode === 'product') {
+      const s0 = productSets.find((x) => x.id === pageId)
+      if (!s0 || s0.folderId === targetFolderId) return
+    } else {
+      const p0 = pages.find((x) => x.id === pageId)
+      if (!p0 || p0.folderId === targetFolderId) return
+    }
+    let crossPlat: Platform | undefined
+    if (mode === 'walk') {
+      const pg = pages.find((x) => x.id === pageId)
+      const tf = folders.find((x) => x.id === targetFolderId)
+      const to = tf ? walkFolderPlat(tf) : undefined
+      if (pg && to && pg.platform !== to) {
+        const choice = await confirmDialog({
+          title: tPd('crossPlatMoveTitle'),
+          message: tPd('crossPlatMovePage', { name: pg.pageName, from: platLabel(pg.platform), to: platLabel(to) })
+        })
+        if (choice !== 'ok') return
+        crossPlat = to
+      }
+    }
+    await pushUndo(mode)
+    if (mode === 'product') {
+      const sibs = await productDb.sets.where('folderId').equals(targetFolderId).toArray()
+      const maxSort = sibs.reduce((m, x) => Math.max(m, x.sortNo ?? 0), 0)
+      await productDb.sets.update(pageId, { folderId: targetFolderId, sortNo: maxSort + 10, updatedAt: Date.now() })
+    } else {
+      const sibs = await db.pages.where('folderId').equals(targetFolderId).toArray()
+      const maxSort = sibs.reduce((m, x) => Math.max(m, x.sortNo ?? 0), 0)
+      await db.pages.update(pageId, { folderId: targetFolderId, sortNo: maxSort + 10, ...(crossPlat ? { platform: crossPlat } : {}) })
+    }
+  }
+
   // ===== 网格卡片拖到侧边栏树放置（页面/标注集/文件夹 → 文件夹行/项目根行，整行高亮 pos: 'in'） =====
 
   /** 文件夹防环：targetId 是否就是 ancestorId 或位于其子孙之下（沿 parentId 上溯，seen 防死循环） */
@@ -1106,8 +1283,7 @@ function SidebarTree() {
 
   /** 网格卡片能否放入：页面/标注集支持跨项目（落到哪个项目/文件夹就归属哪个项目）；文件夹仅同项目
    *  （跨项目需级联迁移其下页面，暂不支持）；未已在目标层；文件夹不可放入自身或其子孙 */
-  const gridCanDropInto = (info: GridDragInfo, projId: string, folderId: string | null): boolean => {
-    if (info.kind !== 'folder') return info.projectId !== projId || info.parentId !== (folderId ?? undefined)
+  const gridCanDropInto = (info: GridDragInfo, projId: string, folderId: string | null): boolean => {    if (info.kind !== 'folder') return info.projectId !== projId || info.parentId !== (folderId ?? undefined)
     if (info.projectId !== projId) return false
     if (info.parentId === (folderId ?? undefined)) return false
     if (folderId !== null) {
@@ -1137,6 +1313,36 @@ function SidebarTree() {
   }
 
   const moveGridItemTo = async (info: GridDragInfo, targetFolderId: string | null, targetProjId: string) => {
+    // 落入另一端的文件夹（walk 模式）需二次确认；确认后端随新父级迁移（页面改端 / 文件夹子树级联改端）
+    let crossPlat: Platform | undefined
+    if (info.mode === 'walk' && targetFolderId) {
+      const tf = folders.find((x) => x.id === targetFolderId)
+      const to = tf ? walkFolderPlat(tf) : undefined
+      if (to) {
+        if (info.kind === 'folder') {
+          const f = folders.find((x) => x.id === info.id)
+          const from = f ? walkFolderPlat(f) : undefined
+          if (f && from && from !== to) {
+            const choice = await confirmDialog({
+              title: tPd('crossPlatMoveTitle'),
+              message: tPd('crossPlatMoveFolder', { name: f.name, from: platLabel(from), to: platLabel(to) })
+            })
+            if (choice !== 'ok') return
+            crossPlat = to
+          }
+        } else {
+          const pg = pages.find((x) => x.id === info.id)
+          if (pg && pg.platform !== to) {
+            const choice = await confirmDialog({
+              title: tPd('crossPlatMoveTitle'),
+              message: tPd('crossPlatMovePage', { name: pg.pageName, from: platLabel(pg.platform), to: platLabel(to) })
+            })
+            if (choice !== 'ok') return
+            crossPlat = to
+          }
+        }
+      }
+    }
     await pushUndo(info.mode)
     const isProduct = info.mode === 'product'
     const folderTable = isProduct ? productDb.folders : db.folders
@@ -1159,13 +1365,109 @@ function SidebarTree() {
     const sortNo = maxSort + 10
     if (info.kind === 'folder') {
       await folderTable.update(info.id, { parentId: targetFolderId ?? undefined, sortNo })
+      if (crossPlat) await setFolderPlatformCascade(info.id, crossPlat)
     } else {
-      // projectId 随落点更新（跨项目移动；同项目时为原值无副作用）；产品标注集带 updatedAt（项目详情/最近访问依赖它）
+      // projectId 随落点更新（跨项目移动；同项目时为原值无副作用）；跨端移入时端随新父级；产品标注集带 updatedAt（项目详情/最近访问依赖它）
       const changes = isProduct
         ? { projectId: targetProjId, folderId: targetFolderId ?? undefined, sortNo, updatedAt: Date.now() }
-        : { projectId: targetProjId, folderId: targetFolderId ?? undefined, sortNo }
+        : { projectId: targetProjId, folderId: targetFolderId ?? undefined, sortNo, ...(crossPlat ? { platform: crossPlat } : {}) }
       await leafTable.update(info.id, changes)
     }
+  }
+
+  // ===== 端分组行放置：网格卡片或侧边栏节点拖到端行释放 → 归入该端 =====
+  // （页面 = 改端并置该端根级末尾；文件夹 = 连子树级联改端；Cmd+Z 可撤回）
+
+  const moveToPlatWalk = async (projId: string, plat: Platform, info: { kind: 'page' | 'folder'; id: string }) => {
+    const proj = projects.find((x) => x.id === projId)
+    const first = proj ? platformList(proj.platform)[0] : undefined
+    const maxOf = (arr: { sortNo?: number }[]) => arr.reduce((m, x) => Math.max(m, x.sortNo ?? 0), 0)
+    const platLabel = (p: Platform) => tPd(`platformBadge:platform_${p}`)
+    if (info.kind === 'folder') {
+      const f = folders.find((x) => x.id === info.id)
+      if (!f || f.projectId !== projId) return
+      // 已在该端根级时为无效操作，不污染撤销栈
+      if (!f.parentId && (f.platform ?? first) === plat) return
+      // 跨端迁移需二次确认（子树随顶层端级联迁移）
+      if ((f.platform ?? first) !== plat) {
+        const choice = await confirmDialog({
+          title: tPd('crossPlatMoveTitle'),
+          message: tPd('crossPlatMoveFolder', { name: f.name, from: platLabel((f.platform ?? first) as Platform), to: platLabel(plat) })
+        })
+        if (choice !== 'ok') return
+      }
+      const sibs = (rootFoldersByProject.get(projId) ?? []).filter((x) => (x.platform ?? first) === plat)
+      await pushUndo('walk')
+      await db.folders.update(info.id, { parentId: undefined, sortNo: maxOf(sibs) + 10 })
+      await setFolderPlatformCascade(info.id, plat)
+    } else {
+      const pg = pages.find((x) => x.id === info.id)
+      if (!pg || pg.projectId !== projId) return
+      if (!pg.folderId && pg.platform === plat) return
+      // 跨端迁移需二次确认
+      if (pg.platform !== plat) {
+        const choice = await confirmDialog({
+          title: tPd('crossPlatMoveTitle'),
+          message: tPd('crossPlatMovePage', { name: pg.pageName, from: platLabel(pg.platform), to: platLabel(plat) })
+        })
+        if (choice !== 'ok') return
+      }
+      const sibs = (rootPagesByProject.get(projId) ?? []).filter((x) => x.platform === plat)
+      await pushUndo('walk')
+      await db.pages.update(info.id, { folderId: undefined, platform: plat, sortNo: maxOf(sibs) + 10 })
+    }
+  }
+
+  /** 网格卡片能否放入端分组行：仅走查模式且同项目（改端不支持跨项目） */
+  const gridCanDropIntoPlat = (info: GridDragInfo, projId: string): boolean =>
+    info.mode === 'walk' && info.projectId === projId
+
+  const handleGridDragOverPlat = (projId: string, plat: Platform) => (e: DragEvent) => {
+    if (!gridDrag || !gridCanDropIntoPlat(gridDrag, projId)) return
+    e.preventDefault()
+    e.dataTransfer.dropEffect = 'move'
+    const id = platGroupKey(projId, plat)
+    setDropHint((prev) => (prev?.kind === 'folder' && prev.id === id && prev.pos === 'in' ? prev : { kind: 'folder', id, pos: 'in' }))
+  }
+
+  const handleGridDropPlat = (projId: string, plat: Platform) => (e: DragEvent) => {
+    const info = gridDrag
+    if (!info || !gridCanDropIntoPlat(info, projId)) return
+    e.preventDefault()
+    setGridDrag(null)
+    setDropHint(null)
+    void moveToPlatWalk(projId, plat, { kind: info.kind === 'folder' ? 'folder' : 'page', id: info.id })
+  }
+
+  /** 侧边栏内部拖拽（同项目的页面/文件夹）能否放到端分组行 */
+  const platDragAccepts = (d: DragInfo | null, projId: string): boolean => {
+    if (!d) return false
+    if (d.kind === 'folder') {
+      const f = folders.find((x) => x.id === d.id)
+      return !!f && f.projectId === projId
+    }
+    if (d.kind === 'page') {
+      const pg = pages.find((x) => x.id === d.id)
+      return !!pg && pg.projectId === projId
+    }
+    return false
+  }
+
+  const handlePlatDragOver = (projId: string, plat: Platform) => (e: DragEvent) => {
+    if (!platDragAccepts(drag, projId)) return
+    e.preventDefault()
+    e.dataTransfer.dropEffect = 'move'
+    const id = platGroupKey(projId, plat)
+    setDropHint((prev) => (prev?.kind === 'folder' && prev.id === id && prev.pos === 'in' ? prev : { kind: 'folder', id, pos: 'in' }))
+  }
+
+  const handlePlatDrop = (projId: string, plat: Platform) => (e: DragEvent) => {
+    if (!platDragAccepts(drag, projId)) return
+    const d = drag!
+    e.preventDefault()
+    setDrag(null)
+    setDropHint(null)
+    void moveToPlatWalk(projId, plat, { kind: d.kind === 'folder' ? 'folder' : 'page', id: d.id })
   }
 
   /** 行样式：拼拖拽中/放置插线指示类 */
@@ -1271,25 +1573,102 @@ function SidebarTree() {
                   </div>
                   {projOpen && (
                     <>
-                      {projRootFolders.map((v) => renderFolderNode(mode, v, p.id, projRootFolders))}
-                      {/* 项目根级未分组页面/标注集：与文件夹并列，仅在项目内互拖排序 */}
-                      {projRootLeaves.map((pg) => (
-                        <div key={pg.id} className="tree-branch">
-                          <Link
-                            to={isProduct ? `/product/${p.id}/set/${pg.id}` : `/project/${p.id}/page/${pg.id}`}
-                            className={rowCls('page', pg.id, `tree-leaf ${routeLeaf === pg.id ? 'active' : ''}`)}
-                            draggable
-                            onDragStart={handleDragStart({ kind: 'page', id: pg.id, parentId: p.id })}
-                            onDragEnd={handleDragEnd}
-                            onDragOver={handleDragOver('page', p.id, pg.id)}
-                            onDragLeave={handleDragLeave(pg.id)}
-                            onDrop={handleDrop(mode, 'page', p.id, pg.id, projRootLeaves)}
-                            title={leafLabel(pg)}
-                          >
-                            {leafLabel(pg)}
-                          </Link>
-                        </div>
-                      ))}
+                      {/* 走查：项目已按端分组 → 端分组行（一级入口）+ 端内文件夹/页面；
+                          未分组（产品模式 / 项目未声明端）回退旧平铺 */}
+                      {(() => {
+                        const platGroups = isProduct ? undefined : walkPlatGroups.get(p.id)
+                        if (platGroups) {
+                          return platGroups.map((g) => {
+                            const key = platGroupKey(p.id, g.platform)
+                            const gOpen = expandedPlats.has(key)
+                            return (
+                              <div key={key} className="tree-branch">
+                                <div
+                                  className={rowCls('folder', key, `tree-row tree-v2 tree-plat platform-${g.platform}`)}
+                                  style={{ paddingLeft: 32 }}
+                                  onDragOver={(e) => {
+                                    if (gridDrag) return handleGridDragOverPlat(p.id, g.platform)(e)
+                                    handlePlatDragOver(p.id, g.platform)(e)
+                                  }}
+                                  onDragLeave={handleDragLeave(key)}
+                                  onDrop={(e) => {
+                                    if (gridDrag) return handleGridDropPlat(p.id, g.platform)(e)
+                                    handlePlatDrop(p.id, g.platform)(e)
+                                  }}
+                                >
+                                  <button
+                                    type="button"
+                                    className={`tree-caret ${gOpen ? 'open' : ''}`}
+                                    onClick={() => toggleInSet(setExpandedPlats, key)}
+                                    title={gOpen ? t('treeCollapse') : t('treeExpand')}
+                                  >
+                                    <CaretIcon />
+                                  </button>
+                                  <Link
+                                    to={`/project/${p.id}?p=${g.platform}`}
+                                    className="tree-label dim"
+                                    onClick={() => setExpandedPlats((prev) => new Set(prev).add(key))}
+                                    title={t2(`platform_${g.platform}`)}
+                                  >
+                                    <span className={`tree-plat-ico platform-${g.platform}`} aria-hidden>
+                                      <PlatformIcon platform={g.platform} size={13} />
+                                    </span>
+                                    {t2(`platform_${g.platform}`)}
+                                  </Link>
+                                  {/* 分组行数字 = 端内全部页面数（直属 + 所有子文件夹递归，不含文件夹数量） */}
+                                  <span className="count count-sm tree-count">{g.total}</span>
+                                </div>
+                                {gOpen && (
+                                  <>
+                                    {/* 端内文件夹/页面：排序拖拽仅在端分组内互拖（parentKey = 端分组行 key） */}
+                                    {g.folders.map((v) => renderFolderNode(mode, v, p.id, g.folders, 0, key))}
+                                    {g.pages.map((pg) => (
+                                      <div key={pg.id} className="tree-branch">
+                                        <Link
+                                          to={`/project/${p.id}/page/${pg.id}`}
+                                          className={rowCls('page', pg.id, `tree-leaf ${routeLeaf === pg.id ? 'active' : ''}`)}
+                                          draggable
+                                          onDragStart={handleDragStart({ kind: 'page', id: pg.id, parentId: key })}
+                                          onDragEnd={handleDragEnd}
+                                          onDragOver={handleDragOver('page', key, pg.id)}
+                                          onDragLeave={handleDragLeave(pg.id)}
+                                          onDrop={handleDrop(mode, 'page', key, pg.id, g.pages)}
+                                          title={leafLabel(pg)}
+                                        >
+                                          {leafLabel(pg)}
+                                        </Link>
+                                      </div>
+                                    ))}
+                                  </>
+                                )}
+                              </div>
+                            )
+                          })
+                        }
+                        return (
+                          <>
+                            {projRootFolders.map((v) => renderFolderNode(mode, v, p.id, projRootFolders))}
+                            {/* 项目根级未分组页面/标注集：与文件夹并列，仅在项目内互拖排序 */}
+                            {projRootLeaves.map((pg) => (
+                              <div key={pg.id} className="tree-branch">
+                                <Link
+                                  to={isProduct ? `/product/${p.id}/set/${pg.id}` : `/project/${p.id}/page/${pg.id}`}
+                                  className={rowCls('page', pg.id, `tree-leaf ${routeLeaf === pg.id ? 'active' : ''}`)}
+                                  draggable
+                                  onDragStart={handleDragStart({ kind: 'page', id: pg.id, parentId: p.id })}
+                                  onDragEnd={handleDragEnd}
+                                  onDragOver={handleDragOver('page', p.id, pg.id)}
+                                  onDragLeave={handleDragLeave(pg.id)}
+                                  onDrop={handleDrop(mode, 'page', p.id, pg.id, projRootLeaves)}
+                                  title={leafLabel(pg)}
+                                >
+                                  {leafLabel(pg)}
+                                </Link>
+                              </div>
+                            ))}
+                          </>
+                        )
+                      })()}
                     </>
                   )}
                 </div>
@@ -1453,9 +1832,14 @@ export default function Layout({ children }: { children: ReactNode }) {
   }, [])
   const theme = themeMode === 'system' ? (systemDark ? 'dark' : 'light') : themeMode
   useEffect(() => {
-    document.documentElement.dataset.theme = theme
+    const root = document.documentElement
+    // 切换瞬间禁用所有过渡动画：带 transition 的组件（顶栏/搜索框/卡片等）随变量瞬时变色，不再慢半拍
+    root.classList.add('theme-switching')
+    root.dataset.theme = theme
     // 原生窗口 chrome 跟随应用解析后的主题：系统深色 + 应用浅色时避免原生层绘制深色外描边
     window.electronAPI.setThemeSource(theme).catch(() => undefined)
+    const timer = window.setTimeout(() => root.classList.remove('theme-switching'), 80)
+    return () => window.clearTimeout(timer)
   }, [theme])
   // 设置页「通用设置」切换主题时同步（含跟随系统）
   useEffect(() => {

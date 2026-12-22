@@ -4,6 +4,7 @@ import {
   permanentlyDeleteWalkFolders,
   permanentlyDeleteWalkPages,
   permanentlyDeleteReports,
+  type CompareGroup,
   type Issue,
   type Project,
   type WalkthroughPage
@@ -92,10 +93,11 @@ async function purgeExpiredRecords(days: number, now: number): Promise<{ ok: num
 /** 收集「全部存活记录」的磁盘引用路径白名单（walk + product，含回收站软删记录）。
  *  范围仅限 images/ 与 attachments/ 命名空间（其他目录不在孤儿扫描范围） */
 async function collectReferencedPaths(): Promise<string[]> {
-  const [projects, pages, issues, pProjects, pAnnotations] = await Promise.all([
+  const [projects, pages, issues, groups, pProjects, pAnnotations] = await Promise.all([
     db.projects.toArray(),
     db.pages.toArray(),
     db.issues.toArray(),
+    db.compareGroups.toArray(),
     productDb.projects.toArray(),
     productDb.annotations.toArray()
   ])
@@ -105,6 +107,11 @@ async function collectReferencedPaths(): Promise<string[]> {
       [p.designImagePath, p.screenshotPath, p.walkDesignPath, p.walkShotPath].filter(
         (v): v is string => !!v
       )
+    ),
+    // 对比组双图（v10 多组对比后走查双图挂组记录，页面字段仅为旧数据迁移源）：
+    // 缺失曾致孤儿清理把组图当无主文件误删（应用启动/打开回收站即触发），组记录还在、缩略图裂图
+    ...groups.flatMap((g: CompareGroup) =>
+      [g.designImagePath, g.screenshotPath].filter((v): v is string => !!v)
     ),
     ...issues.flatMap((i: Issue) => [
       ...(i.fixScreenshotPath ? [i.fixScreenshotPath] : []),

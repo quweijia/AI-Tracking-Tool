@@ -1,6 +1,7 @@
 import { BrowserWindow, app, ipcMain, session, shell } from 'electron'
 import { join, dirname } from 'path'
 import { existsSync, readdirSync, statSync } from 'fs'
+import { rm } from 'fs/promises'
 import { pathToFileURL } from 'url'
 
 /**
@@ -244,6 +245,22 @@ export function registerBrowserHandlers(): void {
         if (!/\.html?$/i.test(p)) return { ok: false, message: '仅支持删除 HTML 报告文件' }
         if (!existsSync(p)) return { ok: true, message: '' }
         await shell.trashItem(p)
+        return { ok: true, message: '' }
+      } catch (err) {
+        return { ok: false, message: err instanceof Error ? err.message : String(err) }
+      }
+    }
+  )
+  // 「彻底删除」（不进回收站）：直接物理删除本地 HTML 报告文件，不送系统废纸篓；文件已不存在视为成功
+  ipcMain.handle(
+    'file:purgeReport',
+    async (_e, filePath: string): Promise<{ ok: boolean; message: string }> => {
+      try {
+        const p = filePath?.trim()
+        if (!p) return { ok: false, message: '缺少报告文件路径' }
+        if (!/\.html?$/i.test(p)) return { ok: false, message: '仅支持删除 HTML 报告文件' }
+        if (!existsSync(p)) return { ok: true, message: '' }
+        await rm(p)
         return { ok: true, message: '' }
       } catch (err) {
         return { ok: false, message: err instanceof Error ? err.message : String(err) }

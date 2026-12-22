@@ -333,7 +333,7 @@ function SetMenu({ menu, sets, onClose, onRenameRequest }: {
       message: t('deleteSetConfirm', { name: set.name }),
       tone: 'danger'
     })
-    if (!ok) return
+    if (ok !== 'ok') return
     await softDeleteProductSets([set.id])
     showToast(t('common:movedToTrash'), { tone: 'info' })
     onClose()
@@ -440,7 +440,7 @@ function ProductFolderModal({
   const handleDelete = async () => {
     if (!folder) return
     const ok = await confirmDialog({ message: t('deleteConfirm', { name: folder.name }), tone: 'danger' })
-    if (!ok) return
+    if (ok !== 'ok') return
     await softDeleteProductFolders([folder.id])
     onDone()
     showToast(t('common:movedToTrash'), { tone: 'info' })
@@ -572,9 +572,29 @@ function ProductFolderCard({
 
   const info = useLiveQuery(
     async () => {
-      // 文件夹内的标注集（网格并列单位），取各集首图作为 3 格缩略图（回收站中的不计入）
-      const sets = (await productDb.sets.where('folderId').equals(folder.id).toArray())
-        .filter((s) => !s.deletedAt)
+      // 文件夹子树内的标注集（网格并列单位），取各集首图作为 3 格缩略图（回收站中的不计入）。
+      // 数量为整棵子树统计：父级文件夹 = 直属标注集 + 所有子文件夹标注集之和
+      const [allFolders, allSets] = await Promise.all([
+        productDb.folders.toArray(),
+        productDb.sets.toArray()
+      ])
+      const childrenOf = new Map<string, string[]>()
+      for (const f of allFolders) {
+        if (f.deletedAt) continue
+        const parentKey = f.parentId ?? ''
+        const list = childrenOf.get(parentKey) ?? []
+        list.push(f.id)
+        childrenOf.set(parentKey, list)
+      }
+      const subtree: string[] = []
+      const walk = (id: string) => {
+        subtree.push(id)
+        for (const cid of childrenOf.get(id) ?? []) walk(cid)
+      }
+      walk(folder.id)
+      const idSet = new Set(subtree)
+      const sets = allSets
+        .filter((s) => !s.deletedAt && s.folderId !== undefined && idSet.has(s.folderId))
         .sort(bySort)
       const samples = await Promise.all(
         sets.slice(0, 3).map(async (s) => {
@@ -776,7 +796,7 @@ function ProjectEditModal({ project, onDone, onCancel }: {
       message: t('deleteConfirm', { name: project.name }),
       tone: 'danger'
     })
-    if (!ok) return
+    if (ok !== 'ok') return
     // 软删除进回收站：项目及其下文件夹/标注集/页面打同一批标记，记录与 Logo 文件全部保留
     await softDeleteProductProjects([project.id])
     navigate('/product')
@@ -1170,7 +1190,7 @@ export default function ProductProjectDetail() {
       message: t('batchDeleteConfirm', { n: selected.size }),
       tone: 'danger'
     })
-    if (!ok) return
+    if (ok !== 'ok') return
     // 删除前快照（Cmd+Z 撤回）：记录完整级联数据，删除落库成功后压撤销栈
     const undoData = await captureProductBatchDeleteUndo([...selected])
     // 软删除进回收站：标注集与文件夹同一批时间戳，记录、标注与页面 Blob 全部保留
@@ -1207,7 +1227,7 @@ export default function ProductProjectDetail() {
       message: t('deletePageConfirm', { name: set.name }),
       tone: 'danger'
     })
-    if (!ok) return
+    if (ok !== 'ok') return
     await softDeleteProductSets([setId])
     showToast(t('common:movedToTrash'), { tone: 'info' })
   }

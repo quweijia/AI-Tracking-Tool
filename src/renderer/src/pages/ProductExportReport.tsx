@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next'
 import { productDb, ProductAnnotation, ProductPage, bySort } from '../db/product'
 import { Category, Severity, ISSUE_STATUS_LABELS, CATEGORY_LABELS, SEVERITY_LABELS } from '../db'
 import type { IssueStatus } from '../db'
-import { db, genId as uiGenId, softDeleteReports } from '../db'
+import { db, genId as uiGenId, softDeleteReports, permanentlyDeleteReports } from '../db'
 import type { ReportRecord } from '../db'
 import { confirmDialog } from '../components/ConfirmDialog'
 import { toIntMeasureValue } from './ProductAnnotationCanvasPage'
@@ -1760,17 +1760,16 @@ document.addEventListener('keydown', function (ev) {
     await handleExport(d)
   }
 
-  /** 删除导出记录：服务器类型同步删除服务器上的文件（失败仅提示，本地记录仍删除）；其余软删进回收站 */
+  /** 删除导出记录：服务器类型同步删除服务器上的文件（失败仅提示，本地记录仍删除）；其余默认软删进回收站，
+   *  弹窗可选「彻底删除」跳过回收站并物理删除本地 HTML 文件 */
   const handleDeleteReport = async (record: ReportRecord) => {
     const isServer = record.type === 'server' && !!record.url
-    if (
-      !(await confirmDialog({
-        message: isServer ? t('page.confirmDeleteServerRecord') : t('page.confirmDeleteRecord', { defaultValue: '确认删除该导出记录？' }),
-        tone: 'danger'
-      }))
-    ) {
-      return
-    }
+    const choice = await confirmDialog({
+      message: isServer ? t('page.confirmDeleteServerRecord') : t('page.confirmDeleteRecord', { defaultValue: '确认删除该导出记录？' }),
+      tone: 'danger',
+      permanent: true
+    })
+    if (choice === 'cancel') return
     if (record.type === 'feishu') {
       // 飞书文档记录：同步把对应飞书文档移入飞书回收站；失败仅提示（本地记录仍删除，避免记录残留无法清理）
       if (
@@ -1787,7 +1786,8 @@ document.addEventListener('keydown', function (ev) {
           setResultMsg({ type: 'error', text: t('msg.feishuDeleteFailed', { msg: res.message }) })
         }
       }
-      await softDeleteReports([record.id], 'product')
+      if (choice === 'permanent') await permanentlyDeleteReports([record.id], true)
+      else await softDeleteReports([record.id], 'product')
       return
     }
     if (isServer) {
@@ -1796,7 +1796,8 @@ document.addEventListener('keydown', function (ev) {
         setResultMsg({ type: 'error', text: t('msg.serverDeleteFailed', { msg: res.message }) })
       }
     }
-    await softDeleteReports([record.id], 'product')
+    if (choice === 'permanent') await permanentlyDeleteReports([record.id], true)
+    else await softDeleteReports([record.id], 'product')
   }
 
   /** 打开在线文档链接 */
@@ -2097,7 +2098,11 @@ document.addEventListener('keydown', function (ev) {
                 onClick={() => handleExport()}
                 disabled={exporting || docLoading || !(allPages?.length)}
               >
-                {exporting ? t('exporting') : t('exportHTML')}
+                {exporting
+                  ? t('exporting')
+                  : exportDest === 'server'
+                    ? t('exportHtmlBtnServer')
+                    : t('exportHtmlBtnLocal')}
               </button>
               {serverReady && (
                 <>

@@ -9,6 +9,8 @@ export default {
   del: '删除',
   testing: '测试中...',
   testConn: '测试连接',
+  showSecret: '显示',
+  hideSecret: '隐藏',
   // 模型弹窗
   editModel: '编辑模型',
   addModel: '添加模型',

@@ -8,6 +8,10 @@ export default {
   batchMode: 'Batch Mode',
   newFolder: 'New Folder',
   newPage: 'New Page',
+  platAll: 'All',
+  crossPlatMoveTitle: 'Move across platforms',
+  crossPlatMoveFolder: '"{{name}}" and its sub-content will be moved from {{from}} to {{to}}. Move it?',
+  crossPlatMovePage: 'Page "{{name}}" will be moved from {{from}} to {{to}}. Move it?',
   artAlt: 'AI Illustration',
   emptyState: 'No content yet. Click "New Folder" or "New Page" to get started.',
 }

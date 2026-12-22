@@ -1,7 +1,7 @@
 {
   "name": "ui-walkthrough",
   "productName": "视序 - AI 走查工作台",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "description": "视序 - AI 走查工作台：设计稿与开发截图对比、标注、复验与报告导出",
   "author": "quweijia",
   "main": "./out/main/index.js",

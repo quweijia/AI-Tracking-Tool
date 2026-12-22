@@ -1,8 +1,10 @@
 import { useLiveQuery } from 'dexie-react-hooks'
-import { useMemo, useState, type DragEvent } from 'react'
+import { useEffect, useMemo, useState, type DragEvent } from 'react'
 import { useTranslation } from 'react-i18next'
-import { db, Platform, PLATFORM_LABELS, platformList, bySort } from '../db'
+import { db, Platform, PLATFORM_LABELS, platformList, bySort, softDeleteProjects, type Project } from '../db'
 import ProjectModal from '../components/ProjectModal'
+import { confirmDialog } from '../components/ConfirmDialog'
+import { showToast } from '../components/Toast'
 import { ProjectCard, ProjectRow, type CardDnd } from '../components/ProjectCard'
 import heroBannerArtUrl from '../assets/hero-banner-xm.png'
 import heroBannerArtDarkUrl from '../assets/hero-banner-xm-dark.png'
@@ -85,6 +87,7 @@ function StatIcon({ kind }: { kind: 'projects' | 'pending' | 'resolved' | 'pages
 
 export default function ProjectList() {
   const { t } = useTranslation('projectList')
+  const { t: tModal } = useTranslation('projectModal')
   // 与侧边栏树排序保持一致：手动 sortNo 优先，未拖过的按创建时间（回收站中的项目不展示）
   const projects = useLiveQuery(async () => (await db.projects.toArray()).filter((p) => !p.deletedAt).sort(bySort), [])
   const stats = useGlobalStats()
@@ -92,6 +95,34 @@ export default function ProjectList() {
   const [keyword, setKeyword] = useState('')
   const [platformFilter, setPlatformFilter] = useState<Platform | 'all'>('all')
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid')
+  /** 卡片右键菜单（编辑/删除项目） */
+  const [ctx, setCtx] = useState<{ x: number; y: number; project: Project } | null>(null)
+  /** 右键「编辑项目」打开的项目编辑弹窗（ProjectModal 编辑模式） */
+  const [editing, setEditing] = useState<Project | null>(null)
+
+  // 点击任意处关闭右键菜单
+  useEffect(() => {
+    if (!ctx) return
+    const close = () => setCtx(null)
+    window.addEventListener('mousedown', close)
+    return () => window.removeEventListener('mousedown', close)
+  }, [ctx])
+
+  const openCtxMenu = (e: React.MouseEvent, project: Project) => {
+    e.preventDefault()
+    setCtx({ x: e.clientX, y: e.clientY, project })
+  }
+
+  /** 右键「删除项目」：确认后软删除进回收站（与编辑弹窗内删除一致） */
+  const deleteFromCtx = async (project: Project) => {
+    const ok = await confirmDialog({
+      message: tModal('deleteConfirm', { name: project.name }),
+      tone: 'danger'
+    })
+    if (ok !== 'ok') return
+    await softDeleteProjects([project.id])
+    showToast(t('common:movedToTrash'), { tone: 'info' })
+  }
 
   const filtered = useMemo(() => {
     const kw = keyword.trim().toLowerCase()
@@ -304,13 +335,23 @@ export default function ProjectList() {
       {viewMode === 'grid' ? (
         <div className="project-grid">
           {filtered.map((p) => (
-            <ProjectCard key={p.id} project={p} dnd={cardDnd(p.id, 'x')} />
+            <ProjectCard
+              key={p.id}
+              project={p}
+              dnd={cardDnd(p.id, 'x')}
+              onContextMenu={(e) => openCtxMenu(e, p)}
+            />
           ))}
         </div>
       ) : (
         <div className="project-rows">
           {filtered.map((p) => (
-            <ProjectRow key={p.id} project={p} dnd={cardDnd(p.id, 'y')} />
+            <ProjectRow
+              key={p.id}
+              project={p}
+              dnd={cardDnd(p.id, 'y')}
+              onContextMenu={(e) => openCtxMenu(e, p)}
+            />
           ))}
         </div>
       )}
@@ -327,6 +368,92 @@ export default function ProjectList() {
       )}
 
       {showNew && <ProjectModal onDone={() => setShowNew(false)} onCancel={() => setShowNew(false)} />}
+      {editing && <ProjectModal project={editing} onDone={() => setEditing(null)} onCancel={() => setEditing(null)} />}
+
+      {/* 卡片右键菜单：编辑项目 / 删除项目 */}
+      {ctx && (
+        <>
+          <div
+            className="modal-mask"
+            style={{ position: 'fixed', zIndex: 9999, background: 'transparent' }}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setCtx(null)}
+            onContextMenu={(e) => {
+              e.preventDefault()
+              setCtx(null)
+            }}
+          />
+          <div
+            className="page-menu"
+            style={{
+              position: 'fixed',
+              left: Math.min(ctx.x, window.innerWidth - 150),
+              top: Math.min(ctx.y, window.innerHeight - 92),
+              zIndex: 10000,
+              minWidth: 132,
+              background: 'var(--card-bg)',
+              border: '1px solid var(--border)',
+              borderRadius: 10,
+              padding: 4,
+              boxShadow: 'var(--shadow-pop)'
+            }}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <button
+              className="page-menu-item"
+              style={ctxItemStyle(false)}
+              onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--fill-soft)')}
+              onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
+              onClick={() => {
+                const p = ctx.project
+                setCtx(null)
+                setEditing(p)
+              }}
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+              </svg>
+              {t('editProject')}
+            </button>
+            <button
+              className="page-menu-item"
+              style={ctxItemStyle(true)}
+              onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--danger-soft)')}
+              onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
+              onClick={() => {
+                const p = ctx.project
+                setCtx(null)
+                void deleteFromCtx(p)
+              }}
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <path d="M3 6h18" />
+                <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
+              </svg>
+              {t('deleteProject')}
+            </button>
+          </div>
+        </>
+      )}
     </div>
   )
+}
+
+/** 右键菜单项内联样式（.page-menu 无全局样式，与产品详情页 SetMenu 同款） */
+function ctxItemStyle(danger: boolean): React.CSSProperties {
+  return {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+    width: '100%',
+    padding: '7px 10px',
+    fontSize: 13,
+    color: danger ? 'var(--danger)' : 'var(--text-2)',
+    background: 'transparent',
+    border: 'none',
+    borderRadius: 7,
+    cursor: 'pointer',
+    textAlign: 'left'
+  }
 }
