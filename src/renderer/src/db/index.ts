@@ -808,6 +808,36 @@ async function syncPageLevelFromFirstGroup(): Promise<void> {
 }
 void syncPageLevelFromFirstGroup()
 
+/** 存量端归属归一：页面端类型跟随所在端目录（与编辑弹窗「端类型只读、归属由端目录决定」口径一致）。
+ *  早期版本新建页端默认 h5、切换文件夹不跟随，出现 PC 端目录下的页面仍标移动端的脏数据；
+ *  按「直属 → 祖先根文件夹的端，兜底项目首个声明端」归一，有实际差异才写入（不动 updatedAt，
+ *  端归属属元数据修正，不应刷新「编辑于」时间） */
+async function syncPagePlatformFromFolder(): Promise<void> {
+  try {
+    const [pages, folders, projects] = await Promise.all([
+      db.pages.toArray(),
+      db.folders.toArray(),
+      db.projects.toArray()
+    ])
+    const folderById = new Map(folders.map((f) => [f.id, f]))
+    for (const page of pages) {
+      if (page.deletedAt || !page.folderId) continue
+      let cur = folderById.get(page.folderId)
+      const seen = new Set<string>()
+      while (cur?.parentId && !seen.has(cur.id)) {
+        seen.add(cur.id)
+        cur = folderById.get(cur.parentId)
+      }
+      const project = projects.find((p) => p.id === page.projectId)
+      const target = cur?.platform ?? platformList(project?.platform)[0]
+      if (target && page.platform !== target) await db.pages.update(page.id, { platform: target })
+    }
+  } catch {
+    // 修复失败下次启动重试，不阻塞主流程
+  }
+}
+void syncPagePlatformFromFolder()
+
 /** 预置端分类（platformKey → 默认名，与 PLATFORM_LABELS 一致；界面展示时 builtin 分类走 i18n label） */
 const BUILTIN_SPEC_CATEGORIES: { name: string; platformKey: Platform }[] = [
   { name: '移动端', platformKey: 'h5' },

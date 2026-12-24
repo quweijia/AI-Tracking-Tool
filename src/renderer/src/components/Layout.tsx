@@ -1091,7 +1091,6 @@ function SidebarTree() {
             onClick={() => {
               setExpandedFolders((prev) => new Set(prev).add(f.id))
             }}
-            title={f.name}
           >
             {f.name}
           </Link>
@@ -1114,7 +1113,6 @@ function SidebarTree() {
                   onDragOver={handleDragOver('page', f.id, pg.id)}
                   onDragLeave={handleDragLeave(pg.id)}
                   onDrop={handleDrop(mode, 'page', f.id, pg.id, vLeaves)}
-                  title={leafLabel(pg)}
                 >
                   {leafLabel(pg)}
                 </Link>
@@ -1204,22 +1202,35 @@ function SidebarTree() {
     const proj = projects.find((x) => x.id === f.projectId)
     return (f.platform ?? (proj ? platformList(proj.platform)[0] : undefined)) as Platform | undefined
   }
+  /** 从文件夹 id 沿父链回溯到一级（顶层）文件夹（本身无父级时返回自身） */
+  const walkTopFolderOf = (id: string) => {
+    let cur = folders.find((x) => x.id === id)
+    const seen = new Set<string>()
+    while (cur?.parentId && !seen.has(cur.id)) {
+      seen.add(cur.id)
+      cur = folders.find((x) => x.id === cur!.parentId)
+    }
+    return cur
+  }
+  /** 文件夹生效端：一级 = 自身端；子文件夹 = 跟随一级祖先端（旧数据兜底项目首个声明端） */
+  const walkEffectivePlat = (f: { id: string; platform?: unknown; projectId: string }): Platform | undefined =>
+    walkFolderPlat(walkTopFolderOf(f.id) ?? f)
 
   /** 树内文件夹移入目标文件夹：置于该层末尾（Cmd+Z 可撤回）；落入另一端的文件夹需二次确认，子树随顶层端级联迁移 */
   const moveTreeFolderInto = async (mode: 'walk' | 'product', folderId: string, targetFolderId: string) => {
-    let crossPlat: Platform | undefined
+    let to: Platform | undefined
     if (mode === 'walk') {
       const f = folders.find((x) => x.id === folderId)
       const tf = folders.find((x) => x.id === targetFolderId)
-      const from = f && tf ? walkFolderPlat(f) : undefined
-      const to = tf ? walkFolderPlat(tf) : undefined
+      // 生效端（一级 = 自身端，子文件夹跟随一级祖先端）：落入新一级祖先下时子树自动继承其端
+      const from = f ? walkEffectivePlat(f) : undefined
+      to = tf ? walkEffectivePlat(tf) : undefined
       if (f && from && to && from !== to) {
         const choice = await confirmDialog({
           title: tPd('crossPlatMoveTitle'),
           message: tPd('crossPlatMoveFolder', { name: f.name, from: platLabel(from), to: platLabel(to) })
         })
         if (choice !== 'ok') return
-        crossPlat = to
       }
     }
     await pushUndo(mode)
@@ -1227,7 +1238,8 @@ function SidebarTree() {
     const all = mode === 'product' ? productFolders : folders
     const maxSort = all.filter((x) => x.parentId === targetFolderId).reduce((m, x) => Math.max(m, x.sortNo ?? 0), 0)
     await folderTable.update(folderId, { parentId: targetFolderId, sortNo: maxSort + 10 })
-    if (crossPlat) await setFolderPlatformCascade(folderId, crossPlat)
+    // 端继承：移动后整棵子树跟随新一级祖先端（同端移动也顺带归一子文件夹旧数据）
+    if (to) await setFolderPlatformCascade(folderId, to)
   }
 
   /** 树内页面/标注集移入目标文件夹：置于该层末尾（Cmd+Z 可撤回）；walk 模式落入另一端文件夹需二次确认，页面端随新父级迁移 */
@@ -1315,13 +1327,15 @@ function SidebarTree() {
   const moveGridItemTo = async (info: GridDragInfo, targetFolderId: string | null, targetProjId: string) => {
     // 落入另一端的文件夹（walk 模式）需二次确认；确认后端随新父级迁移（页面改端 / 文件夹子树级联改端）
     let crossPlat: Platform | undefined
+    let to: Platform | undefined
     if (info.mode === 'walk' && targetFolderId) {
       const tf = folders.find((x) => x.id === targetFolderId)
-      const to = tf ? walkFolderPlat(tf) : undefined
+      // 目标层端 = 其一级祖先端（子文件夹端跟随一级文件夹）
+      to = tf ? walkEffectivePlat(tf) : undefined
       if (to) {
         if (info.kind === 'folder') {
           const f = folders.find((x) => x.id === info.id)
-          const from = f ? walkFolderPlat(f) : undefined
+          const from = f ? walkEffectivePlat(f) : undefined
           if (f && from && from !== to) {
             const choice = await confirmDialog({
               title: tPd('crossPlatMoveTitle'),
@@ -1365,7 +1379,12 @@ function SidebarTree() {
     const sortNo = maxSort + 10
     if (info.kind === 'folder') {
       await folderTable.update(info.id, { parentId: targetFolderId ?? undefined, sortNo })
-      if (crossPlat) await setFolderPlatformCascade(info.id, crossPlat)
+      // 端继承：移动后整棵子树跟随新一级祖先端（移到项目根 = 自身升为一级，随自身端并归一旧数据）
+      if (info.mode === 'walk') {
+        const f = folders.find((x) => x.id === info.id)
+        const newPlat = to ?? (f ? walkFolderPlat(f) : undefined)
+        if (newPlat) await setFolderPlatformCascade(info.id, newPlat)
+      }
     } else {
       // projectId 随落点更新（跨项目移动；同项目时为原值无副作用）；跨端移入时端随新父级；产品标注集带 updatedAt（项目详情/最近访问依赖它）
       const changes = isProduct
@@ -1386,13 +1405,15 @@ function SidebarTree() {
     if (info.kind === 'folder') {
       const f = folders.find((x) => x.id === info.id)
       if (!f || f.projectId !== projId) return
+      // 生效端（一级 = 自身端，子文件夹跟随一级祖先端）
+      const eff = walkEffectivePlat(f)
       // 已在该端根级时为无效操作，不污染撤销栈
-      if (!f.parentId && (f.platform ?? first) === plat) return
-      // 跨端迁移需二次确认（子树随顶层端级联迁移）
-      if ((f.platform ?? first) !== plat) {
+      if (!f.parentId && eff === plat) return
+      // 跨端迁移需二次确认（子树随顶层端级联迁移；同端子文件夹升到该端顶层仅调层级不打扰）
+      if (eff !== plat) {
         const choice = await confirmDialog({
           title: tPd('crossPlatMoveTitle'),
-          message: tPd('crossPlatMoveFolder', { name: f.name, from: platLabel((f.platform ?? first) as Platform), to: platLabel(plat) })
+          message: tPd('crossPlatMoveFolder', { name: f.name, from: platLabel(eff as Platform), to: platLabel(plat) })
         })
         if (choice !== 'ok') return
       }
@@ -1566,7 +1587,6 @@ function SidebarTree() {
                       onClick={() => {
                         setExpandedProjects((prev) => new Set(prev).add(p.id))
                       }}
-                      title={p.name}
                     >
                       {p.name}
                     </Link>
@@ -1608,7 +1628,6 @@ function SidebarTree() {
                                     to={`/project/${p.id}?p=${g.platform}`}
                                     className="tree-label dim"
                                     onClick={() => setExpandedPlats((prev) => new Set(prev).add(key))}
-                                    title={t2(`platform_${g.platform}`)}
                                   >
                                     <span className={`tree-plat-ico platform-${g.platform}`} aria-hidden>
                                       <PlatformIcon platform={g.platform} size={13} />
@@ -1633,7 +1652,6 @@ function SidebarTree() {
                                           onDragOver={handleDragOver('page', key, pg.id)}
                                           onDragLeave={handleDragLeave(pg.id)}
                                           onDrop={handleDrop(mode, 'page', key, pg.id, g.pages)}
-                                          title={leafLabel(pg)}
                                         >
                                           {leafLabel(pg)}
                                         </Link>
@@ -1660,7 +1678,6 @@ function SidebarTree() {
                                   onDragOver={handleDragOver('page', p.id, pg.id)}
                                   onDragLeave={handleDragLeave(pg.id)}
                                   onDrop={handleDrop(mode, 'page', p.id, pg.id, projRootLeaves)}
-                                  title={leafLabel(pg)}
                                 >
                                   {leafLabel(pg)}
                                 </Link>

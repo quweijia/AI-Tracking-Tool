@@ -2,7 +2,7 @@ import { useLiveQuery } from 'dexie-react-hooks'
 import { useParams, Link, useNavigate } from 'react-router-dom'
 import { useEffect, useMemo, useRef, useState, type MouseEvent, type DragEvent, type ChangeEvent } from 'react'
 import { useTranslation } from 'react-i18next'
-import { productDb, ProductAnnotation, ProductPage, genId, bySort, PRODUCT_THUMB_MAX, recordProductVisit } from '../db/product'
+import { productDb, ProductAnnotation, ProductPage, ProductFolder, genId, bySort, PRODUCT_THUMB_MAX, recordProductVisit } from '../db/product'
 import { CATEGORY_UNSET, Category, IssueAttachment, Severity } from '../db'
 import AnnotationCanvas, { NormalizedRect } from '../components/AnnotationCanvas'
 import IssueDrawer from '../components/IssueDrawer'
@@ -853,6 +853,24 @@ export default function ProductAnnotationCanvasPage() {
 
   const project = useLiveQuery(() => productDb.projects.get(projectId!), [projectId])
 
+  /** 面包屑导航：项目根 + 当前标注集所在文件夹的祖先链（与项目详情页口径一致） */
+  const allFolders = useLiveQuery(
+    () => (projectId ? productDb.folders.where('projectId').equals(projectId).toArray() : Promise.resolve([] as ProductFolder[])),
+    [projectId]
+  )
+  const folderChain = useMemo(() => {
+    if (!annotationSet?.folderId || !allFolders) return [] as ProductFolder[]
+    const chain: ProductFolder[] = []
+    let cur = allFolders.find((f) => f.id === annotationSet.folderId)
+    const seen = new Set<string>()
+    while (cur && !seen.has(cur.id)) {
+      seen.add(cur.id)
+      chain.unshift(cur)
+      cur = cur.parentId ? allFolders.find((f) => f.id === cur!.parentId) : undefined
+    }
+    return chain
+  }, [annotationSet?.folderId, allFolders])
+
   /** 集内页面（按 sortNo 排序）——左侧缩略图导航与管理 */
   const setPages = useLiveQuery(
     async () => (await productDb.pages.where('setId').equals(setId!).toArray()).sort(bySort),
@@ -1545,6 +1563,22 @@ export default function ProductAnnotationCanvasPage() {
                 <path d="M15 18l-6-6 6-6" />
               </svg>
             </Link>
+            {/* 完整面包屑：项目根 > 各级文件夹（当前标注集名即右侧标题） */}
+            {project && (
+              <nav className="pc-crumb" aria-label="breadcrumb">
+                <Link to={`/product/${project.id}`} className="pc-crumb-seg">
+                  <span className="crumb-pill-text">{project.name}</span>
+                </Link>
+                {folderChain.map((f) => (
+                  <span key={f.id} className="pc-crumb-item">
+                    <span className="pc-crumb-sep" aria-hidden>/</span>
+                    <Link to={`/product/${project.id}?f=${f.id}`} className="pc-crumb-seg">
+                      <span className="crumb-pill-text">{f.name}</span>
+                    </Link>
+                  </span>
+                ))}
+              </nav>
+            )}
             {renamingSet ? (
               <input
                 ref={setRenameRef}

@@ -2,7 +2,7 @@ import { useLiveQuery } from 'dexie-react-hooks'
 import { useParams, Link, useSearchParams, useLocation, useNavigate } from 'react-router-dom'
 import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
-import { db, genId, recordVisit, touchPage, deleteIssuesCascade, softDeletePages, softDeleteGroups, permanentlyDeleteWalkPages, permanentlyDeleteWalkGroups, ensurePageGroups, CATEGORY_UNSET, Issue, IssueAttachment, Category, Severity, TargetImage, AnnotationShape, CompareGroup, PLATFORM_LABELS, aiAnnotationsToIssues, isRegion, type WalkthroughPage, type Project, type Folder } from '../db'
+import { db, genId, recordVisit, touchPage, deleteIssuesCascade, softDeletePages, softDeleteGroups, permanentlyDeleteWalkPages, permanentlyDeleteWalkGroups, ensurePageGroups, CATEGORY_UNSET, Issue, IssueAttachment, Category, Severity, TargetImage, AnnotationShape, CompareGroup, PLATFORM_LABELS, aiAnnotationsToIssues, isRegion, type WalkthroughPage, type Project, type Folder, type Platform } from '../db'
 import AnnotationCanvas, { NormalizedRect } from '../components/AnnotationCanvas'
 import GroupWalkEngine, { PickElementIcon, type GroupWalkEngineHandle } from '../components/GroupWalkEngine'
 import LinkInputModal from '../components/LinkInputModal'
@@ -17,7 +17,7 @@ import { fetchDesignShot, fetchFrameSize, resolveDevUrl, resolveDevViewport } fr
 import { showToast } from '../components/Toast'
 import { tr } from '../i18n'
 import ReverifyModal from '../components/ReverifyModal'
-import { PlatformBadge } from '../components/PlatformBadge'
+import { PlatformBadge, PlatformIcon } from '../components/PlatformBadge'
 import { useAiTasksStore } from '../stores/aiTasks'
 import { loadProjectSpecTokens, formatSpecSummary } from '../spec/specCheck'
 import { usePointerGlow } from '../hooks/usePointerGlow'
@@ -252,6 +252,7 @@ interface WorkbenchPaneProps {
   page?: WalkthroughPage
   project?: Project
   parentFolder?: Folder
+  folderChain?: Folder[]
   /** 设计规范菜单开关：宿主持有（切组不重读 config），设置页「通用」切换后经事件同步 */
   specMenuOn: boolean
   /** 本面板是否为当前激活组（保活显隐切换沿）：激活瞬间需回放滚动位置（display:none 期间浏览器销毁布局框，滚动归零） */
@@ -276,17 +277,32 @@ function CompareWorkbenchHost() {
   const { projectId, pageId } = useParams<{ projectId: string; pageId: string }>()
   const navigate = useNavigate()
   const page = useLiveQuery(() => db.pages.get(pageId!), [pageId])
+  /** 页面存在性哨兵：undefined=查询中 / 布尔=已确认（true=不存在）。「加载中」不能当「已删除」，
+      否则从设置等页面返回本页首帧必误闪一次 pageGone 空态 */
+  const pageMissing = useLiveQuery(async () => (await db.pages.get(pageId!)) === undefined, [pageId])
   /** 跨组稳定数据：项目 / 页面所在文件夹（横幅返回链接用）；切组只重挂面板，横幅数据不闪空。
       两者合成一次原子查询——分开查时项目先落库、文件夹后到，返回文案会先闪项目名再跳文件夹名。
       查询内先取页面再并行取项目/文件夹：若依赖外部 page?.folderId，首帧 page 未加载时
       查询会早产一次「只有项目名」的中间态，文案仍会闪一下 */
   const backCtx = useLiveQuery(async () => {
     const p = await db.pages.get(pageId!)
-    const [project, parentFolder] = await Promise.all([
+    const [project, allFolders] = await Promise.all([
       db.projects.get(projectId!),
-      p?.folderId ? db.folders.get(p.folderId) : Promise.resolve(undefined)
+      db.folders.where('projectId').equals(projectId!).toArray()
     ])
-    return { project, parentFolder }
+    /** 页面所属文件夹完整链（根级 → 直属父级）：横幅面包屑用；parentFolder 仍取直属父级（返回链接语义不变） */
+    const folderChain: Folder[] = []
+    if (p?.folderId) {
+      const byId = new Map(allFolders.map((f) => [f.id, f]))
+      let cur: Folder | undefined = byId.get(p.folderId)
+      const seen = new Set<string>()
+      while (cur && !seen.has(cur.id)) {
+        seen.add(cur.id)
+        folderChain.unshift(cur)
+        cur = cur.parentId ? byId.get(cur.parentId) : undefined
+      }
+    }
+    return { project, parentFolder: folderChain[folderChain.length - 1], folderChain }
   }, [projectId, pageId])
   /** 设计规范菜单开关：宿主持有（切组不重读 config），设置页切换后经 spec-menu-change 事件即时同步 */
   const [specMenuOn, setSpecMenuOn] = useState(true)
@@ -455,8 +471,14 @@ function CompareWorkbenchHost() {
     return keptGroupIdsRef.current
   }, [activeGroupId, allGroups])
 
-  // 页面本体不存在（已被删除/加载中）且始终无组：给返回出口，避免空白页
-  if (!allGroups.length && !page) {
+  // 首帧加载中（从设置/导出等页面返回时 liveQuery 未就绪）：空壳占位，避免误闪
+  // 「页面不存在或已删除」「暂无对比组」两个空态；数据就绪后直接渲染完整工作台
+  if (pageMissing === undefined || groups === undefined) {
+    return <div className="page compare-page" />
+  }
+
+  // 页面本体确认不存在（已被删除）且始终无组：给返回出口，避免空白页
+  if (!allGroups.length && pageMissing) {
     return (
       <div className="page compare-page">
         <div className="compare-empty-state">
@@ -517,6 +539,7 @@ function CompareWorkbenchHost() {
               page={page}
               project={backCtx?.project}
               parentFolder={backCtx?.parentFolder}
+              folderChain={backCtx?.folderChain}
               specMenuOn={specMenuOn}
               onSwitchGroup={handleSwitchGroup}
               onOpenAddGroup={() => setGroupCreateOpen(true)}
@@ -550,12 +573,16 @@ function CompareWorkbenchHost() {
   )
 }
 
-/** 横幅返回链接缓存（按页面 id）：数据查询落库前的首帧直接显示上次解析好的文案与目标，
-    消除「兜底文案 → 文件夹名」的跳变（从导出报告等页面返回再进同一页时零闪跳）；
-    首次访问的页面无缓存，加载期横幅只显示返回箭头不显示文案 */
-const backLinkCache = new Map<string, { label: string; target: string }>()
+/** 横幅返回链接 + 面包屑/页名缓存（按页面 id）：数据查询落库前的首帧直接显示上次解析好的
+    文案、目标、端类型、文件夹链与页名，消除「兜底文案 → 文件夹名」「... → 页名」的跳变
+    （从导出报告/设置等页面返回再进同一页时零闪跳）；首次访问的页面无缓存，
+    加载期横幅只显示返回箭头不显示文案 */
+const backLinkCache = new Map<
+  string,
+  { label?: string; target: string; projectName?: string; platform?: Platform; folders?: Folder[]; pageName?: string }
+>()
 
-function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn, active, onSwitchGroup, onOpenAddGroup, onOpenRenameGroup, onOpenEditImages, onDeleteGroup }: WorkbenchPaneProps) {
+function WorkbenchPane({ group, groups, page, project, parentFolder, folderChain, specMenuOn, active, onSwitchGroup, onOpenAddGroup, onOpenRenameGroup, onOpenEditImages, onDeleteGroup }: WorkbenchPaneProps) {
   const { t } = useTranslation('compareWorkbench')
   const { projectId, pageId } = useParams<{ projectId: string; pageId: string }>()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -591,15 +618,29 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
       window.removeEventListener('keydown', onKey)
     }
   }, [groupMenu])
-  /** 横幅返回链接目标与文案（文件夹已删除时兜底回项目根）；解析成功后写入缓存供下次首帧直显 */
+  /** 横幅返回链接目标与文案（文件夹已删除时兜底回项目根）；解析成功后合并写入缓存供下次首帧直显 */
   const resolvedTarget = parentFolder ? `/project/${projectId}?f=${parentFolder.id}` : `/project/${projectId}`
   const resolvedLabel = parentFolder?.name ?? project?.name
   const cachedBack = pageId ? backLinkCache.get(pageId) : undefined
   useEffect(() => {
-    if (resolvedLabel && pageId) backLinkCache.set(pageId, { label: resolvedLabel, target: resolvedTarget })
-  }, [resolvedLabel, resolvedTarget, pageId])
+    if (!pageId) return
+    const prev = backLinkCache.get(pageId)
+    backLinkCache.set(pageId, {
+      ...prev,
+      target: resolvedTarget,
+      ...(resolvedLabel ? { label: resolvedLabel } : null),
+      ...(project?.name ? { projectName: project.name } : null),
+      ...(page?.platform ? { platform: page.platform } : null),
+      ...(folderChain ? { folders: folderChain } : null),
+      ...(page?.pageName ? { pageName: page.pageName } : null)
+    })
+  }, [resolvedLabel, resolvedTarget, pageId, project, folderChain, page])
   const backTarget = resolvedLabel ? resolvedTarget : (cachedBack?.target ?? resolvedTarget)
   const backLabel = resolvedLabel ?? cachedBack?.label
+  /** 面包屑端类型 / 文件夹链 / 页面名首帧兜底：查询未就绪时直显上次缓存，消除返回本页时的跳变 */
+  const crumbPlatform = page?.platform ?? cachedBack?.platform
+  const crumbFolders = folderChain ?? cachedBack?.folders ?? []
+  const crumbPageName = page?.pageName ?? cachedBack?.pageName
   // 本组标注：按当前激活组过滤（手动标注与走查采集结果共用同一清单，旧数据 groupId 为空时归入默认组）
   const issues = useLiveQuery(
     async () =>
@@ -1980,14 +2021,30 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
       {!isAnnotateFullscreen && (
       <div className="rv2-hero detail-hero">
         <div className="rv2-hero-main">
-          <Link to={backTarget} className="back-link" draggable={false}>
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-              <path d="M15 18l-6-6 6-6" />
-            </svg>
-            {backLabel}
-          </Link>
+          {/* 面包屑：项目名 / 端类型 / 各级文件夹（首颗带返回箭头回项目根，端类型与文件夹层级可点击直达项目详情对应视图；当前页名由下方标题展示，不入面包屑） */}
+          <div className="hero-crumb">
+            <Link to={`/project/${projectId}`} className="back-link hero-crumb-pill has-icon" draggable={false}>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <path d="M15 18l-6-6 6-6" />
+              </svg>
+              <span className="crumb-pill-text">{project?.name || cachedBack?.projectName || backLabel}</span>
+            </Link>
+            {crumbPlatform && (
+              <Link to={`/project/${projectId}?p=${crumbPlatform}`} className="back-link hero-crumb-pill" draggable={false}>
+                <span className={`crumb-plat-ico platform-${crumbPlatform}`}>
+                  <PlatformIcon platform={crumbPlatform} size={12} />
+                </span>
+                <span className="crumb-pill-text">{PLATFORM_LABELS[crumbPlatform]}</span>
+              </Link>
+            )}
+            {crumbFolders.map((f) => (
+              <Link key={f.id} to={`/project/${projectId}?f=${f.id}`} className="back-link hero-crumb-pill" draggable={false}>
+                <span className="crumb-pill-text">{f.name}</span>
+              </Link>
+            ))}
+          </div>
           <h1 className="rv2-title detail-title">
-            <span className="detail-title-text">{page?.pageName ?? '...'}</span>
+            <span className="detail-title-text">{crumbPageName ?? '...'}</span>
             <button
               className="title-edit-btn"
               onClick={() => setEditPageOpen(true)}
@@ -2016,7 +2073,6 @@ function WorkbenchPane({ group, groups, page, project, parentFolder, specMenuOn,
                     key={g.id}
                     type="button"
                     className={`group-tab${g.id === group.id ? ' active' : ''}`}
-                    title={g.name}
                     onClick={() => {
                       if (g.id !== group.id) onSwitchGroup(g.id)
                     }}

@@ -247,10 +247,19 @@ export default function PageGrid({
    *  落入另一端的文件夹需二次确认，确认后端随新父级迁移（页面改端 / 文件夹子树级联改端） */
   const moveToFolder = async (targetFolderId: string, d: GridDrag) => {
     const platLabel = (p: Platform) => tr(`platform_${p}`, 'platformBadge')
-    const folderPlatOf = (f: Folder) => (f.platform ?? firstPlat) as Platform | undefined
+    /** 文件夹生效端：一级 = 自身端；子文件夹 = 跟随一级祖先端（旧数据兜底项目首个声明端） */
+    const folderEffectivePlat = (f: Folder): Platform | undefined => {
+      let cur = allFolders.find((x) => x.id === f.id)
+      const seen = new Set<string>()
+      while (cur?.parentId && !seen.has(cur.id)) {
+        seen.add(cur.id)
+        cur = allFolders.find((x) => x.id === cur!.parentId)
+      }
+      return ((cur ?? f).platform ?? firstPlat) as Platform | undefined
+    }
     let crossPlat: Platform | undefined
     const tf = allFolders.find((x) => x.id === targetFolderId)
-    const to = tf ? folderPlatOf(tf) : undefined
+    const to = tf ? folderEffectivePlat(tf) : undefined
     // 已在目标层（含残留数据场景）直接跳过，不弹确认
     if (d.kind === 'page') {
       const pg0 = pages.find((p) => p.id === d.id)
@@ -272,7 +281,7 @@ export default function PageGrid({
     }
     if (to && d.kind === 'folder') {
       const f = allFolders.find((x) => x.id === d.id)
-      const from = f ? folderPlatOf(f) : undefined
+      const from = f ? folderEffectivePlat(f) : undefined
       if (f && from && from !== to) {
         const choice = await confirmDialog({
           title: tr('crossPlatMoveTitle', 'projectDetail'),
@@ -298,7 +307,8 @@ export default function PageGrid({
       const siblings = await db.folders.where('parentId').equals(targetFolderId).toArray()
       const maxSort = siblings.reduce((m, x) => Math.max(m, x.sortNo ?? 0), 0)
       await db.folders.update(d.id, { parentId: targetFolderId, sortNo: maxSort + 10 })
-      if (crossPlat) await setFolderPlatformCascade(d.id, crossPlat)
+      // 端继承：移动后整棵子树跟随目标层一级祖先端（同端移动也顺带归一子文件夹旧数据）
+      await setFolderPlatformCascade(d.id, to ?? ((f.platform ?? firstPlat) as Platform))
     }
   }
 

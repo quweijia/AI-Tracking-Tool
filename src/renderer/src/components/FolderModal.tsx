@@ -4,6 +4,7 @@ import { useLiveQuery } from 'dexie-react-hooks'
 import { useTranslation } from 'react-i18next'
 import { db, softDeleteFolders, permanentlyDeleteWalkFolders, setFolderPlatformCascade, Folder, Platform, PLATFORM_LABELS } from '../db'
 import { FOLDER_COLORS, FOLDER_ICONS, FolderIconGlyph } from './FolderIcon'
+import { PlatformIcon } from './PlatformBadge'
 import { confirmDialog } from './ConfirmDialog'
 import { showToast } from './Toast'
 
@@ -43,6 +44,37 @@ export default function FolderModal({ projectId, parentId, folder, platform, pla
     return list
   }, [platforms, folder?.platform, platform])
   const [plat, setPlat] = useState<Platform>(folder?.platform ?? platform ?? platOptions[0])
+
+  // ===== 端类型继承：二级及以下子文件夹跟随一级（顶层）文件夹的端类型，不可手动设置 =====
+  /** 项目下全部有效文件夹（沿父链回溯顶层祖先用） */
+  const projectFolders = useLiveQuery(
+    () => db.folders.where('projectId').equals(projectId).filter((f) => !f.deletedAt).toArray(),
+    [projectId]
+  )
+  /** 从文件夹 id 沿父链回溯到一级文件夹（本身无父级时返回自身） */
+  const topFolderOf = (id: string): Folder | undefined => {
+    let cur = (projectFolders ?? []).find((f) => f.id === id)
+    const seen = new Set<string>()
+    while (cur?.parentId && !seen.has(cur.id)) {
+      seen.add(cur.id)
+      cur = (projectFolders ?? []).find((f) => f.id === cur!.parentId)
+    }
+    return cur
+  }
+  /** 继承态：
+   *  - 编辑模式：被编辑文件夹有父级（二级及以下）→ 跟随一级祖先端类型
+   *  - 新建模式：在文件夹内新建（parentId 有值）→ 跟随该文件夹一级祖先端类型 */
+  const inherited = useMemo(() => {
+    const anchorId = folder ? folder.parentId ?? '' : parentId ?? ''
+    if (!anchorId) return undefined
+    if (!projectFolders) return undefined
+    const top = topFolderOf(anchorId)
+    if (!top) return undefined
+    const plat = (top.platform ?? platform) as Platform | undefined
+    return plat ? { top, plat } : undefined
+  }, [projectFolders, folder?.parentId, parentId, platform])
+  /** 继承态未定（目标有父级但文件夹树未加载完）：暂不渲染端区域，避免选区/继承提示闪烁 */
+  const inheritPending = (folder ? !!folder.parentId : !!parentId) && !projectFolders
 
   /** 同层级命名查重：同一项目、同一父级下的其他文件夹同名时提示并支持跳转 */
   const duplicate = useLiveQuery(() => {
@@ -88,11 +120,18 @@ export default function FolderModal({ projectId, parentId, folder, platform, pla
 
   const handleSave = async () => {
     if (!canSave) return
+    // 继承态下端类型锁定为一级祖先端（旧数据端不一致时顺带归一）
+    const savePlat = inherited ? inherited.plat : plat
     if (folder) {
-      await db.folders.update(folder.id, { name: name.trim(), icon, color })
-      // 端变更：连同子文件夹树级联迁移到新端
-      if (plat !== folder.platform && platOptions.includes(plat)) {
-        await setFolderPlatformCascade(folder.id, plat)
+      const changes: Partial<Folder> = { name: name.trim(), icon, color }
+      if (inherited && folder.platform !== savePlat) changes.platform = savePlat
+      await db.folders.update(folder.id, changes)
+      if (inherited) {
+        // 端有差时整棵子树级联到继承端（修复子文件夹端与一级不一致的旧数据）
+        if (folder.platform !== savePlat) await setFolderPlatformCascade(folder.id, savePlat)
+      } else if (savePlat !== folder.platform && platOptions.includes(savePlat)) {
+        // 一级文件夹端变更：连同子文件夹树级联迁移到新端
+        await setFolderPlatformCascade(folder.id, savePlat)
       }
     } else {
       await db.folders.add({
@@ -102,7 +141,7 @@ export default function FolderModal({ projectId, parentId, folder, platform, pla
         name: name.trim(),
         icon,
         color,
-        platform: plat,
+        platform: savePlat,
         createdAt: Date.now()
       })
     }
@@ -139,26 +178,36 @@ export default function FolderModal({ projectId, parentId, folder, platform, pla
           </div>
         )}
 
-        {/* 端选择：新建时端已由所在视图指定（端筛选/文件夹内继承当前端）则不再展示；
-            仅「全部」视图新建与编辑模式（可跨端迁移）开放选择 */}
-        {(folder || !platform) && (
+        {/* 端选择：
+            - 二级及以下文件夹（编辑）/ 文件夹内新建：端类型跟随一级文件夹，只读继承态不可改
+            - 一级文件夹：「全部」视图新建与编辑模式（可跨端迁移）开放选择 */}
+        {inherited ? (
           <>
             <label className="field-label">{t('platformLabel')}</label>
-            <div className="segmented">
-              {platOptions.map((k) => (
-                <button
-                  key={k}
-                  type="button"
-                  className={`segment-item${plat === k ? ' active' : ''}`}
-                  onClick={() => setPlat(k)}
-                >
-                  {t(`platformBadge:platform_${k}`)}
-                </button>
-              ))}
+            <div className="plat-inherit-hint">
+              <PlatformIcon platform={inherited.plat} size={13} />
+              <span className="pih-name">{t(`platformBadge:platform_${inherited.plat}`)}</span>
+              <span className="pih-desc">{t('platformInheritFrom', { name: inherited.top?.name ?? '' })}</span>
             </div>
-            {folder && <div className="plat-move-hint">{t('platformMoveHint')}</div>}
           </>
-        )}
+        ) : inheritPending ? null : (folder || !platform) && (
+            <>
+              <label className="field-label">{t('platformLabel')}</label>
+              <div className="segmented">
+                {platOptions.map((k) => (
+                  <button
+                    key={k}
+                    type="button"
+                    className={`segment-item${plat === k ? ' active' : ''}`}
+                    onClick={() => setPlat(k)}
+                  >
+                    {t(`platformBadge:platform_${k}`)}
+                  </button>
+                ))}
+              </div>
+              {folder && <div className="plat-move-hint">{t('platformMoveHint')}</div>}
+            </>
+          )}
 
         <label className="field-label">{t('iconLabel')}</label>
         <div className="folder-icon-grid">

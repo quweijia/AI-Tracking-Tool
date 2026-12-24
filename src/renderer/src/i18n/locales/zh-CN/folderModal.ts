@@ -11,6 +11,7 @@ export default {
   // 所属端（项目端分类）
   platformLabel: '所属端',
   platformMoveHint: '切换端后，子文件夹将一并迁移',
+  platformInheritFrom: '继承一级文件夹「{{name}}」端类型，不可修改',
   deleteFolder: '删除文件夹',
   deleteConfirm: '确定删除文件夹「{{name}}」吗？\n其下所有子文件夹、页面、标注与图片文件将一并删除，删除后不可恢复。',
   cancel: '取消',

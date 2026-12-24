@@ -113,6 +113,20 @@ export default function NewWalkthrough() {
   const [folderId, setFolderId] = useState(initialFolderId)
   const [pageName, setPageName] = useState('')
   const [platform, setPlatform] = useState<Platform>('h5')
+
+  // 端跟随文件夹（页面端归属由所在端目录决定，与编辑弹窗端类型只读口径一致）：
+  // 选择/切换文件夹时端同步为该文件夹生效端（直属 → 祖先根的端），避免 PC 端目录下建出移动端页面
+  useEffect(() => {
+    if (!folderId || !folders?.length) return
+    let cur = folders.find((f) => f.id === folderId)
+    const seen = new Set<string>()
+    while (cur?.parentId && !seen.has(cur.id)) {
+      seen.add(cur.id)
+      cur = folders.find((f) => f.id === cur!.parentId)
+    }
+    const folderPlat = cur?.platform as Platform | undefined
+    if (folderPlat && folderPlat !== platform) setPlatform(folderPlat)
+  }, [folderId, folders, platform])
   /** 对比组草稿（多组创建）：双槽位上传或链接采集，提交时按序落库 compareGroups，
    *  首组内容同步写页面级字段（旧读取路径兼容） */
   const [groups, setGroups] = useState<GroupDraft[]>([newGroupDraft()])

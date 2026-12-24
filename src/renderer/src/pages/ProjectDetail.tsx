@@ -61,6 +61,10 @@ function FolderPlusIcon() {
   )
 }
 
+/** 横幅首帧缓存（按文件夹 id）：项目名 + 完整层级链（含当前文件夹）。文件夹/项目查询未就绪时
+    横幅用它直显上次解析好的面包屑与标题，消除从工作台返回上级文件夹/切换层级时的闪跳根视图 */
+const folderHeroCache = new Map<string, { projectName?: string; chain: Folder[] }>()
+
 export default function ProjectDetail() {
   const { t } = useTranslation('projectDetail')
   const { projectId } = useParams<{ projectId: string }>()
@@ -91,8 +95,10 @@ export default function ProjectDetail() {
   // 路由 ?f=<folderId> 决定当前层级：空为项目根，否则进入文件夹视图
   const [searchParams, setSearchParams] = useSearchParams()
   const activeFolderId = searchParams.get('f')
+  /** 当前层文件夹：undefined=查询中 / null=根视图或文件夹已删除 / Folder=就绪。
+      「查询中」不能落进根视图分支渲染，否则从工作台返回上级文件夹时横幅必闪一次根视图 */
   const activeFolder = useLiveQuery(
-    () => (activeFolderId ? db.folders.get(activeFolderId) : undefined),
+    async () => (activeFolderId ? ((await db.folders.get(activeFolderId)) ?? null) : null),
     [activeFolderId]
   )
 
@@ -109,7 +115,7 @@ export default function ProjectDetail() {
   )
   /** 项目第一个声明端（旧数据文件夹端归属的兜底） */
   const firstPlat = platformList(project?.platform)[0]
-  /** 项目声明端列表：端分类项目横幅不提供「全部」视图（默认落第一个端）；未声明端的旧项目保留兼容 */
+  /** 项目声明端列表：端 chip 渲染与「全部」计数用；未声明端的旧项目保留兼容 */
   const declaredPlats = platformList(project?.platform)
   /** 端入口列表：项目声明端在前，实际内容里出现过但未声明的端补在后面（旧数据兜底不丢内容） */
   const platformOrder = useMemo<Platform[]>(() => {
@@ -126,14 +132,15 @@ export default function ProjectDetail() {
     return [...set].sort((a, b) => idx(a) - idx(b))
   }, [project?.platform, projectAllPages, allFolders, firstPlat])
   /** 当前选中的端筛选（?p= 有效且不在文件夹视图）。
-   *  ?p=all = 全部视图（不过滤端）；端分类项目无参数时默认第一个端；未声明端项目空 = 全部（兼容旧数据） */
+   *  ?p=all / 无参数 = 全部视图（不过滤端）：点击项目卡进入详情默认全部；
+   *  仅显式 ?p=<端> 时按端过滤（兼容旧数据隐式默认端的入口） */
   const activePlatform = activeFolderId
     ? undefined
     : activePlatformParam === 'all'
       ? undefined
       : activePlatformParam && platformOrder.includes(activePlatformParam as Platform)
         ? activePlatformParam
-        : declaredPlats[0]
+        : undefined
 
   /** 当前层的子文件夹（根级 = parentId 为空；选中端筛选时按端过滤根级） */
   const subFolders = useMemo(
@@ -183,6 +190,12 @@ export default function ProjectDetail() {
     return chain
   }, [activeFolderId, allFolders])
 
+  // 解析成功后写入横幅缓存（项目名 + 完整链，含当前文件夹），供下次返回本层首帧直显
+  useEffect(() => {
+    if (!activeFolderId || !activeFolder) return
+    folderHeroCache.set(activeFolderId, { projectName: project?.name, chain: [...breadcrumb, activeFolder] })
+  }, [activeFolderId, activeFolder, breadcrumb, project?.name])
+
   /** 文件夹视图所在端（沿父链回溯到顶层文件夹取其端；旧数据兜底项目第一个端） */
   const folderPlat = useMemo(() => {
     if (!activeFolderId) return undefined
@@ -195,17 +208,24 @@ export default function ProjectDetail() {
     return cur?.platform ?? firstPlat
   }, [activeFolderId, allFolders, firstPlat])
 
+  /** 横幅展示口径（含首帧兜底）：文件夹/项目查询未就绪时回退缓存直显，数据到齐后无缝替换 */
+  const cachedHero = activeFolderId ? folderHeroCache.get(activeFolderId) : undefined
+  const dispFolder = activeFolder ?? cachedHero?.chain[cachedHero.chain.length - 1]
+  const dispAncestors = activeFolder ? breadcrumb.slice(0, -1) : (cachedHero?.chain.slice(0, -1) ?? [])
+  const dispProjectName = project?.name ?? cachedHero?.projectName
+  const dispPlat = folderPlat ?? dispFolder?.platform ?? firstPlat
+
   /** 面包屑路径段：文件夹层或端节点（id 以 p: 前缀标识端） */
   type CrumbSeg = { id: string; name: string; platform?: Platform }
   /** 文件夹视图时横幅内的路径胶囊：项目根 + 所属端 + 当前层之上的各层（当前层显示在下方大标题，不重复） */
   const crumbTrail = useMemo<CrumbSeg[]>(() => {
-    const platSeg: Platform | undefined = activeFolderId ? folderPlat : undefined
+    const platSeg: Platform | undefined = activeFolderId ? dispPlat : undefined
     return [
-      { id: '', name: project?.name ?? t('defaultName') },
+      { id: '', name: dispProjectName ?? t('defaultName') },
       ...(platSeg ? [{ id: `p:${platSeg}`, name: tPlat(`platform_${platSeg}`), platform: platSeg }] : []),
-      ...(activeFolderId ? breadcrumb.slice(0, -1) : [])
+      ...(activeFolderId ? dispAncestors : [])
     ]
-  }, [activeFolderId, folderPlat, breadcrumb, project?.name, t, tPlat])
+  }, [activeFolderId, dispPlat, dispAncestors, dispProjectName, t, tPlat])
 
   /** 跳转：'' = 项目根（端分类项目保持当前端上下文），p:<端> = 根级按端筛选，其它 = 文件夹层 */
   const jumpToFolder = (id: string) => {
@@ -242,6 +262,21 @@ export default function ProjectDetail() {
     emitGridDrag(d ? { mode: 'walk', kind: d.kind, id: d.id, projectId: projectId!, parentId: activeFolderId || undefined } : null)
   }
 
+  /** 从文件夹 id 沿父链回溯到一级（顶层）文件夹（本身无父级时返回自身） */
+  const topFolderOfId = (id: string): Folder | undefined => {
+    let cur = (allFolders ?? []).find((f) => f.id === id)
+    const seen = new Set<string>()
+    while (cur?.parentId && !seen.has(cur.id)) {
+      seen.add(cur.id)
+      cur = (allFolders ?? []).find((f) => f.id === cur!.parentId)
+    }
+    return cur
+  }
+
+  /** 文件夹生效端：一级 = 自身端；子文件夹 = 跟随一级祖先端（旧数据兜底项目首个声明端） */
+  const folderEffectivePlat = (f: Folder): Platform =>
+    (topFolderOfId(f.id)?.platform ?? f.platform ?? firstPlat) as Platform
+
   /** id 是否为 ancestorId 的子孙文件夹（沿 parentId 上溯，防环） */
   const folderIsDescendant = (ancestorId: string, id: string): boolean => {
     let cur = (allFolders ?? []).find((f) => f.id === id)
@@ -259,31 +294,31 @@ export default function ProjectDetail() {
    *  目标层为另一端的文件夹时需二次确认，确认后端随新父级迁移（页面改端 / 文件夹子树级联改端） */
   const moveToCrumb = async (targetFolderId: string, d: GridDrag) => {
     const platLabel = (p: Platform) => t(`platformBadge:platform_${p}`)
+    const tf = targetFolderId ? (allFolders ?? []).find((x) => x.id === targetFolderId) : undefined
+    // 目标层端 = 其一级祖先端（一级目标取自身端，旧数据兜底项目首个声明端）
+    const to = tf ? folderEffectivePlat(tf) : undefined
     let crossPlat: Platform | undefined
-    if (targetFolderId) {
-      const tf = (allFolders ?? []).find((x) => x.id === targetFolderId)
-      const to = tf ? ((tf.platform ?? firstPlat) as Platform | undefined) : undefined
-      if (to && d.kind === 'page') {
-        const pg = (levelPages ?? []).find((p) => p.id === d.id)
-        if (pg && pg.platform !== to) {
-          const choice = await confirmDialog({
-            title: t('crossPlatMoveTitle'),
-            message: t('crossPlatMovePage', { name: pg.pageName, from: platLabel(pg.platform), to: platLabel(to) })
-          })
-          if (choice !== 'ok') return
-          crossPlat = to
-        }
+    if (to && d.kind === 'page') {
+      const pg = (levelPages ?? []).find((p) => p.id === d.id)
+      if (pg && pg.platform !== to) {
+        const choice = await confirmDialog({
+          title: t('crossPlatMoveTitle'),
+          message: t('crossPlatMovePage', { name: pg.pageName, from: platLabel(pg.platform), to: platLabel(to) })
+        })
+        if (choice !== 'ok') return
+        crossPlat = to
       }
-      if (to && d.kind === 'folder') {
-        const f = (allFolders ?? []).find((x) => x.id === d.id)
-        const from = f ? ((f.platform ?? firstPlat) as Platform | undefined) : undefined
-        if (f && from && from !== to) {
+    }
+    if (to && d.kind === 'folder') {
+      const f = (allFolders ?? []).find((x) => x.id === d.id)
+      if (f) {
+        const from = folderEffectivePlat(f)
+        if (from !== to) {
           const choice = await confirmDialog({
             title: t('crossPlatMoveTitle'),
             message: t('crossPlatMoveFolder', { name: f.name, from: platLabel(from), to: platLabel(to) })
           })
           if (choice !== 'ok') return
-          crossPlat = to
         }
       }
     }
@@ -309,7 +344,8 @@ export default function ProjectDetail() {
         : (allFolders ?? []).filter((x) => !x.parentId)
       const maxSort = siblings.reduce((m, x) => Math.max(m, x.sortNo ?? 0), 0)
       await db.folders.update(d.id, { parentId: target, sortNo: maxSort + 10 })
-      if (crossPlat) await setFolderPlatformCascade(d.id, crossPlat)
+      // 端继承：移动后整棵子树跟随新一级祖先端（移到项目根 = 自身升为一级，子树随自身端并归一旧数据）
+      await setFolderPlatformCascade(d.id, to ?? ((f.platform ?? firstPlat) as Platform))
     }
   }
 
@@ -339,12 +375,14 @@ export default function ProjectDetail() {
     } else {
       const f = await db.folders.get(d.id)
       if (!f || f.projectId !== projectId || f.deletedAt) return
-      if (f.platform === plat && !f.parentId) return
-      // 跨端拖放需二次确认（子树随顶层端级联迁移）
-      if ((f.platform ?? firstPlat) !== plat) {
+      // 生效端（一级 = 自身端，子文件夹跟随一级祖先端）
+      const eff = folderEffectivePlat(f)
+      if (eff === plat && !f.parentId) return
+      // 跨端拖放需二次确认（子树随顶层端级联迁移；同端子文件夹升到该端顶层仅调层级不打扰）
+      if (eff !== plat) {
         const choice = await confirmDialog({
           title: t('crossPlatMoveTitle'),
-          message: t('crossPlatMoveFolder', { name: f.name, from: platLabel((f.platform ?? firstPlat) as Platform), to: platLabel(plat) })
+          message: t('crossPlatMoveFolder', { name: f.name, from: platLabel(eff), to: platLabel(plat) })
         })
         if (choice !== 'ok') return
       }
@@ -446,7 +484,7 @@ export default function ProjectDetail() {
       {/* 顶部横幅：文件夹视图显示路径导航 + 当前文件夹名；根视图显示返回 + 项目名 */}
       <div className="rv2-hero detail-hero">
         <div className="rv2-hero-main">
-          {inFolderView && activeFolder ? (
+          {activeFolderId && activeFolder !== null ? (
             <>
               {/* 路径胶囊链：项目根 → 端 → 各层文件夹，点击直达当前层之上的层级。
                   拖住网格内的页面/文件夹悬停到胶囊上高亮，释放即移动到该层/该端 */}
@@ -454,14 +492,15 @@ export default function ProjectDetail() {
               <h1 className="rv2-title detail-title">
                 <span
                   className="folder-title-glyph"
-                  style={activeFolder.color ? { color: activeFolder.color } : undefined}
+                  style={dispFolder?.color ? { color: dispFolder.color } : undefined}
                 >
-                  <FolderIconGlyph icon={activeFolder.icon} size={30} color={activeFolder.color} />
+                  <FolderIconGlyph icon={dispFolder?.icon} size={30} color={dispFolder?.color} />
                 </span>
-                <span className="detail-title-text">{activeFolder.name}</span>
+                <span className="detail-title-text">{dispFolder?.name ?? ''}</span>
                 <button
                   className="title-edit-btn"
-                  onClick={() => setFolderModal({ mode: 'edit', folder: activeFolder })}
+                  onClick={() => activeFolder && setFolderModal({ mode: 'edit', folder: activeFolder })}
+                  disabled={!activeFolder}
                   title={t('editFolder')}
                 >
                   <PencilIcon />
@@ -491,7 +530,7 @@ export default function ProjectDetail() {
                 <div className="plat-filter-bar">
                   <button
                     type="button"
-                    className={`plat-filter-chip${activePlatformParam === 'all' || (!declaredPlats.length && !activePlatformParam) ? ' active' : ''}`}
+                    className={`plat-filter-chip${activePlatformParam === 'all' || !activePlatformParam ? ' active' : ''}`}
                     onClick={() => setSearchParams(declaredPlats.length ? { p: 'all' } : {})}
                   >
                     {t('platAll')}

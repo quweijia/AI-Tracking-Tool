@@ -8122,6 +8122,44 @@ button.root-icon {
   flex: 1;
 }
 
+/* 标注画板页顶栏面包屑：项目根 > 各级文件夹（当前标注集名即标题，不再重复成段）
+   紧凑单行，超宽逐级截断，与右侧标题/操作按钮共享剩余宽度 */
+.pc-crumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex-shrink: 1;
+  font-size: var(--fs-13);
+}
+.pc-crumb-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.pc-crumb-sep {
+  color: var(--text-3);
+  flex-shrink: 0;
+  user-select: none;
+}
+.pc-crumb-seg {
+  color: var(--text-2);
+  text-decoration: none;
+  min-width: 0;
+  max-width: 160px;
+  overflow: hidden;
+  transition: color 0.15s;
+}
+.pc-crumb-seg .crumb-pill-text {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.pc-crumb-seg:hover {
+  color: var(--primary);
+}
+
 /* 顶栏右侧标注计数徽标 */
 .pc-annotation-count {
   margin-right: 32px;
